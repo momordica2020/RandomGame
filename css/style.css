@@ -1,0 +1,201 @@
+/* =============================================================================
+ * 确定性哈希沙盒 - Deterministic Sandbox
+ * 全局样式
+ * ============================================================================= */
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  background: #1a1a2e;
+  color: #e0e0e0;
+  overflow: hidden;
+  user-select: none;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+#toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 16px;
+  background: #16213e;
+  border-bottom: 2px solid #0f3460;
+  flex-wrap: wrap;
+  z-index: 10;
+  min-height: 52px;
+}
+
+#toolbar label {
+  font-size: 13px;
+  color: #a0a0c0;
+  white-space: nowrap;
+}
+
+#seedInput {
+  width: 140px;
+  padding: 4px 8px;
+  background: #0f3460;
+  border: 1px solid #533483;
+  color: #e0e0e0;
+  border-radius: 4px;
+  font-size: 13px;
+  outline: none;
+}
+
+#seedInput:focus { border-color: #e94560; }
+
+button {
+  padding: 5px 14px;
+  background: #533483;
+  color: #e0e0e0;
+  border: 1px solid #7b4fbf;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 13px;
+  transition: background 0.15s;
+  white-space: nowrap;
+}
+
+button:hover { background: #7b4fbf; }
+button.active { background: #e94560; border-color: #e94560; }
+button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+#timeSlider {
+  flex: 1;
+  min-width: 150px;
+  height: 6px;
+  accent-color: #e94560;
+  cursor: pointer;
+}
+
+#tickDisplay {
+  font-size: 13px;
+  color: #e94560;
+  font-weight: bold;
+  min-width: 100px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  font-family: 'Consolas', 'SF Mono', 'Cascadia Code', monospace;
+}
+
+.speed-group { display: flex; gap: 2px; }
+.speed-group button { padding: 5px 10px; min-width: 36px; }
+
+#btnFastForward {
+  background: #1a5c2a;
+  border-color: #2a8c3a;
+  font-weight: bold;
+}
+#btnFastForward:hover { background: #2a7c3a; }
+
+.toggle-group { display: flex; gap: 2px; }
+.toggle-group button { padding: 5px 10px; }
+
+#info {
+  position: absolute;
+  bottom: 12px;
+  left: 12px;
+  font-size: 11px;
+  color: #8080a0;
+  pointer-events: none;
+  z-index: 5;
+  background: rgba(22,33,62,0.85);
+  padding: 4px 10px;
+  border-radius: 4px;
+}
+
+canvas {
+  display: block;
+  flex: 1;
+  cursor: grab;
+}
+
+canvas:active { cursor: grabbing; }
+
+#tooltip {
+  position: absolute;
+  pointer-events: none;
+  background: rgba(0,0,0,0.85);
+  color: #fff;
+  padding: 4px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  display: none;
+  z-index: 20;
+  white-space: nowrap;
+}
+
+/* =============================================================================
+ * HUD 信息面板
+ * ============================================================================= */
+#hud {
+  position: absolute;
+  top: 64px;
+  right: 12px;
+  z-index: 15;
+  background: rgba(22,33,62,0.88);
+  border: 1px solid rgba(123,79,191,0.4);
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 12px;
+  line-height: 1.7;
+  min-width: 160px;
+  pointer-events: none;
+  backdrop-filter: blur(4px);
+}
+
+.hud-row {
+  color: #c0c0e0;
+  white-space: nowrap;
+}
+
+#hudCoord { color: #80c0ff; }
+#hudChunk { color: #a0d0a0; }
+#hudCalendar { color: #ffd080; }
+#hudTime { color: #e0c0ff; }
+#hudSeason { color: #ffa0a0; }
+#hudWeather { color: #80d0ff; font-size: 13px; }
+#hudEco { color: #c0d0c0; font-size: 11px; }
+
+/* =============================================================================
+ * 动物信息弹出面板
+ * ============================================================================= */
+#entityInfo {
+  position: absolute;
+  z-index: 25;
+  background: rgba(22,33,62,0.95);
+  border: 1px solid rgba(200,160,80,0.6);
+  border-radius: 8px;
+  padding: 12px 14px;
+  min-width: 180px;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.5);
+  backdrop-filter: blur(6px);
+}
+#entityInfoTitle {
+  font-size: 14px;
+  font-weight: bold;
+  color: #ffc860;
+  margin-bottom: 6px;
+  padding-right: 20px;
+}
+#entityInfoBody {
+  font-size: 12px;
+  line-height: 1.8;
+  color: #c0c0e0;
+}
+#entityInfoBody .label { color: #8090b0; }
+#entityInfoBody .value { color: #e0e0f0; font-weight: bold; }
+#entityInfoClose {
+  position: absolute;
+  top: 6px;
+  right: 10px;
+  cursor: pointer;
+  color: #8090b0;
+  font-size: 14px;
+  line-height: 1;
+  pointer-events: auto;
+}
+#entityInfoClose:hover { color: #e94560; }

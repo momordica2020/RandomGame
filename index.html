@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>确定性哈希沙盒 - Deterministic Sandbox</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<div id="toolbar">
+  <label>种子 Seed:</label>
+  <input type="text" id="seedInput" value="HelloWorld" placeholder="输入种子字符串">
+  <button id="btnRegen" title="重新生成世界">重新生成</button>
+
+  <button id="btnRewind" title="倒播">⏪</button>
+  <button id="btnPause" title="播放/暂停">▶</button>
+
+  <input type="range" id="timeSlider" min="0" max="1000" value="0" step="1">
+
+  <span id="tickDisplay">Tick: 0</span>
+
+  <span class="speed-group">
+    <button data-speed="1" class="active">1x</button>
+    <button data-speed="2">2x</button>
+    <button data-speed="5">5x</button>
+  </span>
+
+  <button id="btnFastForward" title="快进100年">⏩ 100年</button>
+
+  <span class="toggle-group">
+    <button id="btnToggleEco" title="生态可视化（红白球）">🌿 生态</button>
+    <button id="btnToggleWeather" title="天气效果（雨/雪）" class="active">🌧 天气</button>
+  </span>
+</div>
+
+<canvas id="gameCanvas"></canvas>
+
+<!-- HUD 信息面板 -->
+<div id="hud">
+  <div id="hudCoord" class="hud-row">坐标: (0, 0)</div>
+  <div id="hudChunk" class="hud-row">区块: (0, 0) | 海洋</div>
+  <div id="hudCalendar" class="hud-row">第1年 1月1日</div>
+  <div id="hudTime" class="hud-row">白天 12:00</div>
+  <div id="hudSeason" class="hud-row">春</div>
+  <div id="hudWeather" class="hud-row">☀ 晴</div>
+  <div id="hudEco" class="hud-row" style="margin-top:4px;border-top:1px solid rgba(123,79,191,0.3);padding-top:4px;">湿度:50% 植被:60% 草地 兔:2.0 狼:0.3</div>
+</div>
+
+<div id="info">拖拽平移 | 滚轮缩放 | 点击动物查看详情</div>
+<div id="tooltip"></div>
+
+<!-- 动物信息面板 -->
+<div id="entityInfo" style="display:none;">
+  <div id="entityInfoTitle"></div>
+  <div id="entityInfoBody"></div>
+  <div id="entityInfoClose" title="关闭">✕</div>
+</div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
