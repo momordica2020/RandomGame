@@ -12,17 +12,25 @@ import { getCalendar, getWeather, getWeatherSeed } from './time-manager.js';
 import { getEcoTick, getEcologyRegion, ECO_CELL_SIZE } from './ecology.js';
 
 // ---- LOD 阈值 ----
-const LOD_MICRO_THRESHOLD = 0.4;   // zoom >= 0.4 → 微观细节
-const LOD_ENTITY_THRESHOLD = 0.6;  // zoom >= 0.6 → 显示实体
+const LOD_MACRO_MAX = 0.38;       // zoom < 此值 → 纯宏观
+const LOD_MICRO_MIN = 0.45;       // zoom > 此值 → 纯微观
+const LOD_ENTITY_THRESHOLD = 0.6; // zoom >= 此值 → 显示实体
+// 0.38 ~ 0.45 之间为过渡带，宏观/微观交叉淡入淡出
 
 let canvas, ctx;
+// 当前实际相机值（每帧向目标值插值靠近，实现平滑缩放/平移）
 let cameraX = 0, cameraY = 0;
 let zoom = 1;
 let tileSize = 32;
+// 目标相机值（setCamera 设置目标，render 时平滑过渡）
+let targetX = 0, targetY = 0, targetZoom = 1;
 
 // 缩放防抖
 let zoomDebounceTimer = null;
 let isZooming = false;
+
+// 平滑插值系数（越大越快到达目标，0.25 = 约4帧到位）
+const CAMERA_LERP = 0.25;
 
 // ---- 显示开关 ----
 let showEcologyOverlay = false;  // 生态可视化，默认关闭
@@ -53,17 +61,48 @@ export function getCanvasSize() {
 
 export function getCamera() { return { x: cameraX, y: cameraY, zoom }; }
 
-export function setCamera(x, y, z) {
-  cameraX = x;
-  cameraY = y;
-  zoom = z;
-  tileSize = Math.max(4, Math.min(128, 32 * zoom));
+/** 获取目标相机值（用于滚轮缩放基于目标值而非插值中的当前值） */
+export function getTargetCamera() { return { x: targetX, y: targetY, zoom: targetZoom }; }
 
+export function setCamera(x, y, z) {
+  targetX = x;
+  targetY = y;
+  targetZoom = Math.max(0.1, Math.min(5, z));
+
+  // 标记正在缩放/平移，用于防抖预加载
   isZooming = true;
   if (zoomDebounceTimer) clearTimeout(zoomDebounceTimer);
   zoomDebounceTimer = setTimeout(() => {
     isZooming = false;
-  }, 100);
+  }, 120);
+}
+
+/**
+ * 立即跳转到目标值（无插值），用于重新生成世界或大 tick 跳跃
+ */
+export function snapCamera(x, y, z) {
+  targetX = cameraX = x;
+  targetY = cameraY = y;
+  targetZoom = zoom = Math.max(0.1, Math.min(5, z));
+  tileSize = Math.max(4, Math.min(128, 32 * zoom));
+  isZooming = false;
+  if (zoomDebounceTimer) { clearTimeout(zoomDebounceTimer); zoomDebounceTimer = null; }
+}
+
+/**
+ * 每帧将当前相机值向目标值插值靠近
+ * 使用指数衰减实现帧率无关的平滑过渡
+ */
+function updateCameraSmoothing() {
+  const needUpdate = Math.abs(targetX - cameraX) > 0.001 ||
+                     Math.abs(targetY - cameraY) > 0.001 ||
+                     Math.abs(targetZoom - zoom) > 0.001;
+  if (!needUpdate) return;
+
+  cameraX += (targetX - cameraX) * CAMERA_LERP;
+  cameraY += (targetY - cameraY) * CAMERA_LERP;
+  zoom += (targetZoom - zoom) * CAMERA_LERP;
+  tileSize = Math.max(4, Math.min(128, 32 * zoom));
 }
 
 export function isInZoomTransition() { return isZooming; }
@@ -89,22 +128,40 @@ export function screenToWorld(sx, sy) {
 }
 
 function getCurrentLOD() {
-  if (zoom < LOD_MICRO_THRESHOLD) return 'macro';
-  return 'micro';
+  if (zoom < LOD_MACRO_MAX) return 'macro';
+  if (zoom > LOD_MICRO_MIN) return 'micro';
+  return 'blend'; // 过渡带
+}
+
+/** 过渡带中的微观混合比例 (0=纯宏观, 1=纯微观) */
+function getBlendFactor() {
+  if (zoom <= LOD_MACRO_MAX) return 0;
+  if (zoom >= LOD_MICRO_MIN) return 1;
+  return (zoom - LOD_MACRO_MAX) / (LOD_MICRO_MIN - LOD_MACRO_MAX);
 }
 
 // =============================================================================
 // 主渲染入口
 // =============================================================================
 export function render(seed, tick) {
+  // 每帧平滑插值相机
+  updateCameraSmoothing();
+
   const lod = getCurrentLOD();
   const cal = getCalendar(tick);
   const season = cal.season ? cal.season.id : null;
 
   if (lod === 'macro') {
     renderMacro(seed, tick, season);
-  } else {
+  } else if (lod === 'micro') {
     renderMicro(seed, tick, season);
+  } else {
+    // 过渡带：先画宏观底图，再叠加微观（带 alpha 淡入）
+    renderMacro(seed, tick, season);
+    const alpha = getBlendFactor();
+    ctx.globalAlpha = alpha;
+    renderMicro(seed, tick, season, true);
+    ctx.globalAlpha = 1;
   }
 
   // 昼夜叠加层
@@ -120,8 +177,8 @@ export function render(seed, tick) {
     renderWeatherParticles(seed, tick, weather, cal);
   }
 
-  // 生态可视化叠加层（仅在微观模式下显示，且用户开启）
-  if (lod === 'micro' && showEcologyOverlay) {
+  // 生态可视化叠加层（在微观或过渡带显示，且用户开启）
+  if ((lod === 'micro' || lod === 'blend') && showEcologyOverlay) {
     renderEcologyOverlay(seed, tick);
   }
 }
@@ -129,12 +186,14 @@ export function render(seed, tick) {
 // =============================================================================
 // 微观渲染管线 (zoom >= 0.4): 渐进式 Chunk 加载
 // =============================================================================
-function renderMicro(seed, tick, season) {
+function renderMicro(seed, tick, season, blendMode) {
   const { w, h } = getCanvasSize();
   const ts = tileSize;
 
-  ctx.fillStyle = '#0a0a1a';
-  ctx.fillRect(0, 0, w, h);
+  if (!blendMode) {
+    ctx.fillStyle = '#0a0a1a';
+    ctx.fillRect(0, 0, w, h);
+  }
 
   if (ts < 2) return;
 
@@ -170,9 +229,10 @@ function renderMicro(seed, tick, season) {
         ctx.fillStyle = color;
         ctx.fillRect(sx, sy, ss, ss);
 
-        // 异步生成完整 Chunk（限制每帧生成数量）
+        // 异步生成完整 Chunk（过渡带中限制更严格，避免堆积）
+        const maxGen = blendMode ? 1 : MAX_CHUNK_GEN_PER_FRAME;
         const key = `${seed}|${cx}|${cy}|${season}`;
-        if (!pendingChunks.has(key) && genCount < MAX_CHUNK_GEN_PER_FRAME) {
+        if (!pendingChunks.has(key) && genCount < maxGen) {
           pendingChunks.add(key);
           genCount++;
           setTimeout(() => {
@@ -184,16 +244,23 @@ function renderMicro(seed, tick, season) {
     }
   }
 
-  // 网格线
-  if (ts > 12) {
-    ctx.strokeStyle = 'rgba(255,255,255,0.03)';
+  // 网格线（在过渡带中随微观比例淡入）—— 仅画纵横线，O(n) 而非 O(n²)
+  const gridAlpha = blendMode ? 0.03 * getBlendFactor() : 0.03;
+  if (ts > 12 && gridAlpha > 0.001) {
+    ctx.strokeStyle = `rgba(255,255,255,${gridAlpha})`;
     ctx.lineWidth = 0.5;
-    for (let gx = startX; gx <= endX; gx++) {
-      for (let gy = startY; gy <= endY; gy++) {
-        const sp = worldToScreen(gx, gy);
-        ctx.strokeRect(sp.x, sp.y, ts, ts);
-      }
+    ctx.beginPath();
+    for (let gx = startX; gx <= endX + 1; gx++) {
+      const sp = worldToScreen(gx, 0);
+      ctx.moveTo(sp.x, 0);
+      ctx.lineTo(sp.x, h);
     }
+    for (let gy = startY; gy <= endY + 1; gy++) {
+      const sp = worldToScreen(0, gy);
+      ctx.moveTo(0, sp.y);
+      ctx.lineTo(w, sp.y);
+    }
+    ctx.stroke();
   }
 
   // === 第二遍：叠加 Delta 修改 ===
@@ -397,13 +464,17 @@ function drawParticles(weatherId, tick, w, h) {
   const rainIntensity = 0.8 + Math.sin(windTime * 0.23) * 0.2 + Math.abs(gustWind) * 0.15;
 
   // 使用周期性 tick 避免大数浮点精度问题导致取模异常
+  // 倒播时 tick 为负，取模后仍为正，保证雨滴始终向下落
   const CYCLE = 10000;
-  const cycleTick = tick % CYCLE;
+  const cycleTick = ((tick % CYCLE) + CYCLE) % CYCLE;
   const cycleHeight = h + 60;
 
+  // 雨滴每帧下落距离 = fallSpeed，但需要乘以一个合理的倍率使雨滴可见地移动
+  // 使用 cycleTick 的小周期内连续递增，保证始终向下
   for (const p of weatherParticles) {
     // 下落速度：始终为正，确保雨滴只向下落
     const fallSpeed = Math.max(0.3, p.speed * rainIntensity * 0.35);
+    // 每帧下落 fallSpeed 像素，cycleTick 连续递增保证始终向下
     const rawY = (p.y + fallSpeed * cycleTick + p.phaseOffset * 120) % cycleHeight;
     const y = rawY - 30;
 
@@ -411,7 +482,9 @@ function drawParticles(weatherId, tick, w, h) {
       // 雪花：柔和飘动，多层正弦叠加
       const sway1 = Math.sin(tick * 0.025 + p.phaseOffset * 6.28) * 18;
       const sway2 = Math.cos(tick * 0.017 + p.phaseOffset * 4.5) * 8;
-      const x = (p.x + sway1 + sway2 + windStrength * tick * 0.015 + w) % w;
+      // 风力使用周期性 tick 避免大 tick 时漂移累积
+      const windOffset = windStrength * cycleTick * 0.015;
+      const x = (p.x + sway1 + sway2 + windOffset + w) % w;
 
       ctx.fillStyle = `rgba(255,255,255,${p.opacity})`;
       ctx.beginPath();
@@ -544,57 +617,450 @@ function drawStump(sx, sy, ts) {
 
 function drawEntity(sx, sy, ts, type, state) {
   if (!type || !state) return;
-  const cx = sx;
-  const cy = sy;
   const size = type.size * ts;
+  const dir = state.dir || { dx: 0, dy: 1 };
 
   ctx.save();
-  ctx.translate(cx, cy);
+  ctx.translate(sx, sy);
 
-  if (state.phase === 'eating') {
-    const bob = Math.sin(state.frame * Math.PI / 5) * ts * 0.05;
-    drawAnimalBody(0, bob, size, type.color);
+  // 根据移动方向旋转/翻转身体朝向
+  const facingRight = dir.dx >= 0;
+  if (!facingRight) ctx.scale(-1, 1);
 
-    if (state.frame % 3 === 0) {
-      ctx.fillStyle = '#4a8c3f';
-      ctx.beginPath();
-      ctx.arc(size * 0.3, -size * 0.3, size * 0.12, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  } else if (state.phase === 'moving') {
-    const bounce = Math.abs(Math.sin(state.frame * Math.PI / 3)) * ts * 0.08;
-    drawAnimalBody(0, -bounce, size, type.color);
-
-    if (state.dir) {
-      ctx.fillStyle = 'rgba(255,255,255,0.3)';
-      ctx.beginPath();
-      ctx.arc(state.dir.dx * size * 0.3, state.dir.dy * size * 0.3, size * 0.1, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  } else {
-    drawAnimalBody(0, 0, size, type.color);
-    ctx.fillStyle = 'rgba(255,0,0,0.3)';
-    ctx.beginPath();
-    ctx.arc(0, -size * 0.4, size * 0.08, 0, Math.PI * 2);
-    ctx.fill();
+  // 各物种不同的绘制方式
+  switch (type.id) {
+    case 'rabbit': drawRabbit(size, state, ts); break;
+    case 'fox':    drawFox(size, state, ts); break;
+    case 'deer':   drawDeer(size, state, ts); break;
+    case 'boar':   drawBoar(size, state, ts); break;
+    case 'bird':   drawBird(size, state, ts, facingRight); break;
+    case 'fish':   drawFish(size, state, ts); break;
+    default:       drawGenericAnimal(size, state, type.color, ts);
   }
 
   ctx.restore();
 }
 
-function drawAnimalBody(cx, cy, size, color) {
+// ---- 兔子：圆身体 + 长耳 + 跳跃步态 ----
+function drawRabbit(size, state, ts) {
+  const color = '#d4a574';
+  const isMoving = state.phase === 'moving';
+  const hop = isMoving ? Math.abs(Math.sin(state.frame * Math.PI / 3)) * ts * 0.12 : 0;
+  const earWag = Math.sin(state.frame * 0.5) * 0.15;
+
+  // 影子
+  ctx.fillStyle = 'rgba(0,0,0,0.15)';
+  ctx.beginPath();
+  ctx.ellipse(0, size * 0.25, size * 0.28, size * 0.08, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 身体（椭圆）
   ctx.fillStyle = color;
   ctx.beginPath();
-  ctx.ellipse(cx, cy, size * 0.3, size * 0.2, 0, 0, Math.PI * 2);
+  ctx.ellipse(0, -hop, size * 0.28, size * 0.2, 0, 0, Math.PI * 2);
   ctx.fill();
 
+  // 头
   ctx.beginPath();
-  ctx.arc(cx + size * 0.2, cy - size * 0.05, size * 0.15, 0, Math.PI * 2);
+  ctx.arc(size * 0.18, -hop - size * 0.08, size * 0.14, 0, Math.PI * 2);
   ctx.fill();
 
+  // 长耳朵
+  ctx.fillStyle = '#c4956a';
+  ctx.save();
+  ctx.translate(size * 0.15, -hop - size * 0.2);
+  ctx.rotate(earWag);
+  ctx.beginPath();
+  ctx.ellipse(0, -size * 0.08, size * 0.04, size * 0.12, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  ctx.save();
+  ctx.translate(size * 0.22, -hop - size * 0.2);
+  ctx.rotate(-earWag);
+  ctx.beginPath();
+  ctx.ellipse(0, -size * 0.08, size * 0.04, size * 0.12, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // 眼睛
   ctx.fillStyle = '#111';
   ctx.beginPath();
-  ctx.arc(cx + size * 0.25, cy - size * 0.08, size * 0.04, 0, Math.PI * 2);
+  ctx.arc(size * 0.24, -hop - size * 0.1, size * 0.025, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 尾巴（白色绒球）
+  ctx.fillStyle = '#f0e8d8';
+  ctx.beginPath();
+  ctx.arc(-size * 0.22, -hop, size * 0.06, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 吃草特效
+  if (state.phase === 'eating' && state.frame % 4 < 2) {
+    ctx.fillStyle = '#6a9a3a';
+    ctx.beginPath();
+    ctx.arc(size * 0.32, -hop + size * 0.05, size * 0.04, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// ---- 狐狸：尖嘴 + 大尾巴 + 潜行步态 ----
+function drawFox(size, state, ts) {
+  const color = '#e07030';
+  const isMoving = state.phase === 'moving';
+  const crouch = isMoving ? Math.sin(state.frame * Math.PI / 3) * ts * 0.03 : 0;
+
+  // 影子
+  ctx.fillStyle = 'rgba(0,0,0,0.15)';
+  ctx.beginPath();
+  ctx.ellipse(0, size * 0.22, size * 0.3, size * 0.08, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 大尾巴（蓬松）
+  ctx.fillStyle = '#d06020';
+  const tailWag = Math.sin(state.frame * 0.4) * 0.3;
+  ctx.save();
+  ctx.translate(-size * 0.25, crouch - size * 0.05);
+  ctx.rotate(-0.5 + tailWag);
+  ctx.beginPath();
+  ctx.ellipse(0, 0, size * 0.1, size * 0.18, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#f0d0a0';
+  ctx.beginPath();
+  ctx.arc(-size * 0.06, -size * 0.1, size * 0.05, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // 身体
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.ellipse(0, crouch, size * 0.3, size * 0.16, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 头（尖嘴）
+  ctx.beginPath();
+  ctx.ellipse(size * 0.22, crouch - size * 0.05, size * 0.16, size * 0.12, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 尖嘴
+  ctx.fillStyle = '#c06020';
+  ctx.beginPath();
+  ctx.moveTo(size * 0.35, crouch - size * 0.05);
+  ctx.lineTo(size * 0.42, crouch - size * 0.02);
+  ctx.lineTo(size * 0.35, crouch + size * 0.02);
+  ctx.closePath();
+  ctx.fill();
+
+  // 耳朵（三角尖耳）
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(size * 0.16, crouch - size * 0.14);
+  ctx.lineTo(size * 0.22, crouch - size * 0.24);
+  ctx.lineTo(size * 0.24, crouch - size * 0.12);
+  ctx.closePath();
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(size * 0.26, crouch - size * 0.14);
+  ctx.lineTo(size * 0.32, crouch - size * 0.22);
+  ctx.lineTo(size * 0.3, crouch - size * 0.1);
+  ctx.closePath();
+  ctx.fill();
+
+  // 眼睛
+  ctx.fillStyle = '#111';
+  ctx.beginPath();
+  ctx.arc(size * 0.28, crouch - size * 0.07, size * 0.025, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 捕猎指示器
+  if (state.phase === 'hunting') {
+    ctx.fillStyle = 'rgba(255,0,0,0.25)';
+    ctx.beginPath();
+    ctx.arc(size * 0.28, crouch - size * 0.12, size * 0.04, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// ---- 鹿：长腿 + 鹿角 + 优雅步态 ----
+function drawDeer(size, state, ts) {
+  const color = '#8b6914';
+  const isMoving = state.phase === 'moving';
+  const legPhase = isMoving ? state.frame : 0;
+
+  // 影子
+  ctx.fillStyle = 'rgba(0,0,0,0.15)';
+  ctx.beginPath();
+  ctx.ellipse(0, size * 0.3, size * 0.3, size * 0.08, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 四条腿（步态动画）
+  ctx.strokeStyle = '#6b5010';
+  ctx.lineWidth = size * 0.04;
+  const legOffsets = [
+    [size * 0.12, size * 0.08, Math.sin(legPhase * Math.PI / 3) * size * 0.06],
+    [size * 0.18, size * 0.08, -Math.sin(legPhase * Math.PI / 3) * size * 0.06],
+    [-size * 0.12, size * 0.08, Math.sin(legPhase * Math.PI / 3 + Math.PI) * size * 0.06],
+    [-size * 0.18, size * 0.08, -Math.sin(legPhase * Math.PI / 3 + Math.PI) * size * 0.06],
+  ];
+  for (const [lx, ly, swing] of legOffsets) {
+    ctx.beginPath();
+    ctx.moveTo(lx, ly);
+    ctx.lineTo(lx + swing, size * 0.28);
+    ctx.stroke();
+  }
+
+  // 身体
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, size * 0.3, size * 0.14, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 颈
+  ctx.beginPath();
+  ctx.moveTo(size * 0.2, -size * 0.05);
+  ctx.quadraticCurveTo(size * 0.3, -size * 0.18, size * 0.3, -size * 0.22);
+  ctx.quadraticCurveTo(size * 0.25, -size * 0.05, size * 0.2, -size * 0.05);
+  ctx.fill();
+
+  // 头
+  ctx.beginPath();
+  ctx.ellipse(size * 0.32, -size * 0.22, size * 0.1, size * 0.07, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 鹿角
+  ctx.strokeStyle = '#5a3a10';
+  ctx.lineWidth = size * 0.03;
+  ctx.beginPath();
+  ctx.moveTo(size * 0.28, -size * 0.28);
+  ctx.lineTo(size * 0.25, -size * 0.38);
+  ctx.moveTo(size * 0.25, -size * 0.35);
+  ctx.lineTo(size * 0.2, -size * 0.35);
+  ctx.moveTo(size * 0.32, -size * 0.28);
+  ctx.lineTo(size * 0.36, -size * 0.38);
+  ctx.moveTo(size * 0.35, -size * 0.35);
+  ctx.lineTo(size * 0.4, -size * 0.33);
+  ctx.stroke();
+
+  // 眼睛
+  ctx.fillStyle = '#111';
+  ctx.beginPath();
+  ctx.arc(size * 0.35, -size * 0.22, size * 0.02, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 尾巴
+  ctx.fillStyle = '#f0e8d8';
+  ctx.beginPath();
+  ctx.arc(-size * 0.25, -size * 0.02, size * 0.04, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+// ---- 野猪：粗壮身体 + 獠牙 + 蹒跚步态 ----
+function drawBoar(size, state, ts) {
+  const color = '#5a4030';
+  const isMoving = state.phase === 'moving';
+  const wobble = isMoving ? Math.sin(state.frame * Math.PI / 3) * ts * 0.04 : 0;
+
+  // 影子
+  ctx.fillStyle = 'rgba(0,0,0,0.2)';
+  ctx.beginPath();
+  ctx.ellipse(0, size * 0.25, size * 0.32, size * 0.1, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 短粗腿
+  ctx.fillStyle = '#4a3528';
+  ctx.fillRect(size * 0.1, size * 0.1, size * 0.06, size * 0.18);
+  ctx.fillRect(-size * 0.16, size * 0.1, size * 0.06, size * 0.18);
+
+  // 身体（粗壮椭圆）
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.ellipse(0, wobble, size * 0.32, size * 0.18, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 背部鬃毛
+  ctx.strokeStyle = '#3a2818';
+  ctx.lineWidth = size * 0.025;
+  for (let i = 0; i < 4; i++) {
+    const mx = -size * 0.18 + i * size * 0.1;
+    ctx.beginPath();
+    ctx.moveTo(mx, wobble - size * 0.15);
+    ctx.lineTo(mx, wobble - size * 0.22);
+    ctx.stroke();
+  }
+
+  // 头（大鼻子）
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.ellipse(size * 0.26, wobble - size * 0.05, size * 0.15, size * 0.13, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 鼻子
+  ctx.fillStyle = '#4a3528';
+  ctx.beginPath();
+  ctx.ellipse(size * 0.38, wobble, size * 0.06, size * 0.05, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 獠牙
+  ctx.strokeStyle = '#e0d8c0';
+  ctx.lineWidth = size * 0.02;
+  ctx.beginPath();
+  ctx.moveTo(size * 0.34, wobble + size * 0.02);
+  ctx.lineTo(size * 0.3, wobble + size * 0.08);
+  ctx.stroke();
+
+  // 小耳朵
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(size * 0.18, wobble - size * 0.16);
+  ctx.lineTo(size * 0.24, wobble - size * 0.22);
+  ctx.lineTo(size * 0.22, wobble - size * 0.1);
+  ctx.closePath();
+  ctx.fill();
+
+  // 眼睛
+  ctx.fillStyle = '#111';
+  ctx.beginPath();
+  ctx.arc(size * 0.3, wobble - size * 0.08, size * 0.02, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+// ---- 鸟：翅膀拍动 + 飞翔/栖息 ----
+function drawBird(size, state, ts, facingRight) {
+  const color = '#4080c0';
+  const wingFlap = Math.sin(state.frame * Math.PI / 2) * 0.6;
+  const isFlying = state.phase === 'flying';
+
+  // 影子（飞行时影子在地面）
+  if (isFlying) {
+    ctx.fillStyle = 'rgba(0,0,0,0.1)';
+    ctx.beginPath();
+    ctx.ellipse(0, size * 0.5, size * 0.2, size * 0.05, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const yOffset = isFlying ? Math.sin(state.frame * 0.2) * size * 0.1 : 0;
+
+  // 身体
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.ellipse(0, yOffset, size * 0.18, size * 0.12, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 翅膀（拍动动画）
+  ctx.fillStyle = '#3070b0';
+  ctx.save();
+  ctx.translate(-size * 0.05, yOffset - size * 0.05);
+  ctx.rotate(wingFlap);
+  ctx.beginPath();
+  ctx.ellipse(0, -size * 0.08, size * 0.12, size * 0.05, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  ctx.translate(size * 0.05, yOffset - size * 0.05);
+  ctx.rotate(-wingFlap);
+  ctx.beginPath();
+  ctx.ellipse(0, -size * 0.08, size * 0.12, size * 0.05, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // 头
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(size * 0.15, yOffset - size * 0.08, size * 0.08, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 喙
+  ctx.fillStyle = '#e0a020';
+  ctx.beginPath();
+  ctx.moveTo(size * 0.2, yOffset - size * 0.1);
+  ctx.lineTo(size * 0.26, yOffset - size * 0.06);
+  ctx.lineTo(size * 0.2, yOffset - size * 0.04);
+  ctx.closePath();
+  ctx.fill();
+
+  // 眼睛
+  ctx.fillStyle = '#111';
+  ctx.beginPath();
+  ctx.arc(size * 0.17, yOffset - size * 0.1, size * 0.02, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 尾羽
+  ctx.fillStyle = '#3070b0';
+  ctx.beginPath();
+  ctx.moveTo(-size * 0.15, yOffset);
+  ctx.lineTo(-size * 0.3, yOffset - size * 0.04);
+  ctx.lineTo(-size * 0.3, yOffset + size * 0.04);
+  ctx.closePath();
+  ctx.fill();
+}
+
+// ---- 鱼：身体摆动 + 水波纹 ----
+function drawFish(size, state, ts) {
+  const color = '#60a0d0';
+  const tailWag = Math.sin(state.frame * Math.PI / 2) * 0.4;
+  const isSwimming = state.phase === 'swimming';
+
+  // 水波纹
+  if (state.frame % 3 === 0) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.15)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(0, 0, size * 0.3, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // 身体
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, size * 0.22, size * 0.1, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 尾巴（摆动）
+  ctx.save();
+  ctx.translate(-size * 0.2, 0);
+  ctx.rotate(tailWag);
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(-size * 0.12, -size * 0.08);
+  ctx.lineTo(-size * 0.12, size * 0.08);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // 鳍
+  ctx.fillStyle = '#5090c0';
+  ctx.beginPath();
+  ctx.moveTo(0, -size * 0.08);
+  ctx.lineTo(-size * 0.04, -size * 0.14);
+  ctx.lineTo(size * 0.04, -size * 0.08);
+  ctx.closePath();
+  ctx.fill();
+
+  // 眼睛
+  ctx.fillStyle = '#111';
+  ctx.beginPath();
+  ctx.arc(size * 0.14, -size * 0.02, size * 0.02, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+// ---- 通用动物绘制（后备） ----
+function drawGenericAnimal(size, state, color, ts) {
+  const isMoving = state.phase === 'moving';
+  const bounce = isMoving ? Math.abs(Math.sin(state.frame * Math.PI / 3)) * ts * 0.06 : 0;
+  ctx.fillStyle = 'rgba(0,0,0,0.15)';
+  ctx.beginPath();
+  ctx.ellipse(0, size * 0.22, size * 0.28, size * 0.08, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.ellipse(0, -bounce, size * 0.28, size * 0.18, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(size * 0.2, -bounce - size * 0.05, size * 0.14, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#111';
+  ctx.beginPath();
+  ctx.arc(size * 0.24, -bounce - size * 0.08, size * 0.03, 0, Math.PI * 2);
   ctx.fill();
 }
 

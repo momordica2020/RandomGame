@@ -4,7 +4,7 @@
 // 职责: 按 Chunk 批量生成地形到 OffscreenCanvas，拼图块边缘渲染，宏观视图快速采样
 // =============================================================================
 
-import { getTileColor, getSeasonalTileColor, getSeasonalTreeCrown, canHaveTree, getTreeVariant, getBiome, BIOMES, canHaveRock, canHaveCactus, canHaveBush, canHaveReed, getDecorationVariant, getRiverInfo, isNearRiver, RIVER_THRESH, RIVER_MED_THRESH, getRiverbankColor, getRiverbankParentBiome, getTileCorners } from './biome-gen.js';
+import { getTileColor, getSeasonalTileColor, getSeasonalTreeCrown, canHaveTree, getTreeVariant, getTreeGrowthStage, getBiome, BIOMES, canHaveRock, canHaveCactus, canHaveBush, canHaveReed, canHaveFlower, canHaveMushroom, canHaveFern, getFlowerColor, getDecorationVariant, getRiverInfo, isNearRiver, RIVER_THRESH, RIVER_MED_THRESH, getRiverbankColor, getRiverbankParentBiome, getTileOutline } from './biome-gen.js';
 import { hashCoordinate } from './prng.js';
 
 export const CHUNK_SIZE = 16;
@@ -21,7 +21,7 @@ const DOMINANT_COLORS = {
 
 // ---- 缓存 ----
 const chunkCache = new Map();
-const MAX_CACHE_SIZE = 256;
+const MAX_CACHE_SIZE = 1024;
 
 // Worker 引用
 let worker = null;
@@ -102,7 +102,7 @@ function buildChunkFromWorkerData(seed, cx, cy, season, colors, biomeIds, treeFl
       }
 
       if (treeFlags[idx]) {
-        drawTreeOnChunk(ctx, px, py, BASE_TILE_SIZE, getTreeVariant(seed, wx, wy), season);
+        drawTreeOnChunk(ctx, px, py, BASE_TILE_SIZE, getTreeVariant(seed, wx, wy), season, seed, wx, wy);
       }
       drawDecorationsOnChunk(ctx, px, py, BASE_TILE_SIZE, seed, wx, wy);
     }
@@ -152,7 +152,7 @@ function doGenerateChunk(seed, cx, cy, season) {
       }
 
       if (canHaveTree(seed, wx, wy)) {
-        drawTreeOnChunk(ctx, px, py, BASE_TILE_SIZE, getTreeVariant(seed, wx, wy), season);
+        drawTreeOnChunk(ctx, px, py, BASE_TILE_SIZE, getTreeVariant(seed, wx, wy), season, seed, wx, wy);
       }
       drawDecorationsOnChunk(ctx, px, py, BASE_TILE_SIZE, seed, wx, wy);
     }
@@ -205,225 +205,137 @@ export function getChunkDominantColor(seed, cx, cy, season) {
 }
 
 // =============================================================================
-// 拼图块瓦片渲染（斜向轮廓 + 地形集聚）
-// 根据四个角的邻居关系决定切角，形成自然的地貌边界
+// 拼图块瓦片渲染（共享边缘曲线 + 地形集聚）
+// 相邻方块共享同一条边缘曲线，交界处完美贴合，形成自然复杂的地貌边界
 // =============================================================================
 
 /**
- * 获取邻居地貌（跳过河流/河岸，用上游地貌替代）
- */
-function getNeighborBiomeId(seed, x, y) {
-  const biome = getBiome(seed, x, y);
-  if (biome.id === 'river' || biome.id === 'riverbank') {
-    return getRiverbankParentBiome(seed, x, y);
-  }
-  return biome.id;
-}
-
-/**
- * 获取邻居瓦片的颜色（用于切角填充）
- */
-function getNeighborColor(seed, x, y, season) {
-  const biome = getBiome(seed, x, y);
-  if (biome.id === 'river') {
-    return '#1a60b0'; // 河流色
-  }
-  if (biome.id === 'riverbank') {
-    return getRiverbankColor(seed, x, y);
-  }
-  return season ? getSeasonalTileColor(seed, x, y, season) : getTileColor(seed, x, y);
-}
-
-/**
- * 绘制拼图块瓦片：根据四个角的切角类型构建多边形
- * 切角类型：0=无切角, 1=对角切, 2=小三角, 3=反向小三角
+ * 绘制拼图块瓦片：使用与相邻方块共享的边缘曲线构建多边形
+ * 相邻方块采样同一组曲线点，交界处完美贴合，形成复杂自然交界线
+ * 先填充整个方块作为底色（消除拼图块弯曲边缘外的黑色缝隙），再绘制异形多边形
  */
 function drawPuzzleTile(ctx, px, py, ts, seed, wx, wy, baseColor, season) {
-  const corners = getTileCorners(seed, wx, wy);
-  const [tl, tr, bl, br] = corners;
-  const cut = ts * 0.45; // 对角切尺寸
+  // 先用底色填满整个方块，消除拼图曲线外的背景色透出
+  ctx.fillStyle = baseColor;
+  ctx.fillRect(px, py, ts, ts);
 
-  // 构建多边形顶点
-  const verts = [];
-
-  // TL 角
-  if (tl === 1) {
-    verts.push({ x: px + cut, y: py });
-    verts.push({ x: px, y: py + cut });
-  } else if (tl === 2) {
-    verts.push({ x: px + cut * 0.5, y: py });
-    verts.push({ x: px, y: py + cut * 0.5 });
-  } else {
-    verts.push({ x: px, y: py });
-  }
-
-  // TR 角
-  if (tr === 1) {
-    verts.push({ x: px + ts - cut, y: py });
-    verts.push({ x: px + ts, y: py + cut });
-  } else if (tr === 2) {
-    verts.push({ x: px + ts - cut * 0.5, y: py });
-    verts.push({ x: px + ts, y: py + cut * 0.5 });
-  } else {
-    verts.push({ x: px + ts, y: py });
-  }
-
-  // BR 角
-  if (br === 1) {
-    verts.push({ x: px + ts, y: py + ts - cut });
-    verts.push({ x: px + ts - cut, y: py + ts });
-  } else if (br === 2) {
-    verts.push({ x: px + ts, y: py + ts - cut * 0.5 });
-    verts.push({ x: px + ts - cut * 0.5, y: py + ts });
-  } else {
-    verts.push({ x: px + ts, y: py + ts });
-  }
-
-  // BL 角
-  if (bl === 1) {
-    verts.push({ x: px + cut, y: py + ts });
-    verts.push({ x: px, y: py + ts - cut });
-  } else if (bl === 2) {
-    verts.push({ x: px + cut * 0.5, y: py + ts });
-    verts.push({ x: px, y: py + ts - cut * 0.5 });
-  } else {
-    verts.push({ x: px, y: py + ts });
-  }
-
-  // 绘制多边形
+  // 再绘制异形拼图块多边形（覆盖在底色上，边缘曲线自然过渡到邻居）
+  const pts = getTileOutline(seed, wx, wy, ts);
   ctx.fillStyle = baseColor;
   ctx.beginPath();
-  ctx.moveTo(verts[0].x, verts[0].y);
-  for (let i = 1; i < verts.length; i++) {
-    ctx.lineTo(verts[i].x, verts[i].y);
+  ctx.moveTo(px + pts[0][0], py + pts[0][1]);
+  for (let i = 1; i < pts.length; i++) {
+    ctx.lineTo(px + pts[i][0], py + pts[i][1]);
   }
   ctx.closePath();
   ctx.fill();
-
-  // 绘制切角三角形（用邻居颜色填充）
-  drawCornerCuts(ctx, px, py, ts, seed, wx, wy, corners, season);
-}
-
-/**
- * 绘制切角区域：用邻居地貌的颜色填充被切掉的三角形
- */
-function drawCornerCuts(ctx, px, py, ts, seed, wx, wy, corners, season) {
-  const [tl, tr, bl, br] = corners;
-  const cut = ts * 0.45;
-
-  // TL 角切角 → 用对角邻居 (wx-1, wy-1) 的颜色
-  if (tl === 1) {
-    const nColor = getNeighborColor(seed, wx - 1, wy - 1, season);
-    ctx.fillStyle = nColor;
-    ctx.beginPath();
-    ctx.moveTo(px, py);
-    ctx.lineTo(px + cut, py);
-    ctx.lineTo(px, py + cut);
-    ctx.closePath();
-    ctx.fill();
-  } else if (tl === 2) {
-    const nColor = getNeighborColor(seed, wx - 1, wy - 1, season);
-    ctx.fillStyle = nColor;
-    ctx.beginPath();
-    ctx.moveTo(px, py);
-    ctx.lineTo(px + cut * 0.5, py);
-    ctx.lineTo(px, py + cut * 0.5);
-    ctx.closePath();
-    ctx.fill();
-  }
-
-  // TR 角切角 → 用对角邻居 (wx+1, wy-1) 的颜色
-  if (tr === 1) {
-    const nColor = getNeighborColor(seed, wx + 1, wy - 1, season);
-    ctx.fillStyle = nColor;
-    ctx.beginPath();
-    ctx.moveTo(px + ts, py);
-    ctx.lineTo(px + ts - cut, py);
-    ctx.lineTo(px + ts, py + cut);
-    ctx.closePath();
-    ctx.fill();
-  } else if (tr === 2) {
-    const nColor = getNeighborColor(seed, wx + 1, wy - 1, season);
-    ctx.fillStyle = nColor;
-    ctx.beginPath();
-    ctx.moveTo(px + ts, py);
-    ctx.lineTo(px + ts - cut * 0.5, py);
-    ctx.lineTo(px + ts, py + cut * 0.5);
-    ctx.closePath();
-    ctx.fill();
-  }
-
-  // BR 角切角 → 用对角邻居 (wx+1, wy+1) 的颜色
-  if (br === 1) {
-    const nColor = getNeighborColor(seed, wx + 1, wy + 1, season);
-    ctx.fillStyle = nColor;
-    ctx.beginPath();
-    ctx.moveTo(px + ts, py + ts);
-    ctx.lineTo(px + ts, py + ts - cut);
-    ctx.lineTo(px + ts - cut, py + ts);
-    ctx.closePath();
-    ctx.fill();
-  } else if (br === 2) {
-    const nColor = getNeighborColor(seed, wx + 1, wy + 1, season);
-    ctx.fillStyle = nColor;
-    ctx.beginPath();
-    ctx.moveTo(px + ts, py + ts);
-    ctx.lineTo(px + ts, py + ts - cut * 0.5);
-    ctx.lineTo(px + ts - cut * 0.5, py + ts);
-    ctx.closePath();
-    ctx.fill();
-  }
-
-  // BL 角切角 → 用对角邻居 (wx-1, wy+1) 的颜色
-  if (bl === 1) {
-    const nColor = getNeighborColor(seed, wx - 1, wy + 1, season);
-    ctx.fillStyle = nColor;
-    ctx.beginPath();
-    ctx.moveTo(px, py + ts);
-    ctx.lineTo(px + cut, py + ts);
-    ctx.lineTo(px, py + ts - cut);
-    ctx.closePath();
-    ctx.fill();
-  } else if (bl === 2) {
-    const nColor = getNeighborColor(seed, wx - 1, wy + 1, season);
-    ctx.fillStyle = nColor;
-    ctx.beginPath();
-    ctx.moveTo(px, py + ts);
-    ctx.lineTo(px + cut * 0.5, py + ts);
-    ctx.lineTo(px, py + ts - cut * 0.5);
-    ctx.closePath();
-    ctx.fill();
-  }
 }
 
 // =============================================================================
-// 树木绘制
+// 树木绘制（含生长阶段 + 季节变化 + 风摆角度）
 // =============================================================================
-function drawTreeOnChunk(ctx, px, py, ts, variant, season) {
+function drawTreeOnChunk(ctx, px, py, ts, variant, season, seed, wx, wy) {
   const cx = px + ts / 2;
   const cy = py + ts / 2;
-  const trunkW = ts * 0.12;
-  const trunkH = ts * 0.35;
-  ctx.fillStyle = '#5c3a1e';
-  ctx.fillRect(cx - trunkW / 2, cy - trunkH * 0.2, trunkW, trunkH);
+  const stage = getTreeGrowthStage(seed, wx, wy);
+
+  // 生长阶段缩放：幼苗0.4, 幼树0.65, 成熟1.0, 老树1.2
+  const stageScale = [0.4, 0.65, 1.0, 1.2][stage];
+  // 冬季落叶树缩小树冠（针叶树除外，variant 0 为针叶）
+  const isConifer = variant === 0;
+  const winterLeafLoss = season === 'winter' && !isConifer ? 0.5 : 1.0;
+
+  const trunkW = ts * 0.12 * stageScale;
+  const trunkH = ts * 0.35 * stageScale;
+  // 风摆角度（确定性，基于坐标）
+  const windAngle = (hashCoordinate(seed, wx, wy, 950) % 100 - 50) * 0.001;
+
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(windAngle);
+
+  // 树干
+  ctx.fillStyle = stage >= 2 ? '#5c3a1e' : '#6a4a28';
+  ctx.fillRect(-trunkW / 2, -trunkH * 0.2, trunkW, trunkH);
+
+  // 老树树干纹理
+  if (stage === 3) {
+    ctx.strokeStyle = '#3a2810';
+    ctx.lineWidth = 0.5;
+    ctx.beginPath();
+    ctx.moveTo(-trunkW * 0.3, -trunkH * 0.15);
+    ctx.lineTo(-trunkW * 0.3, trunkH * 0.1);
+    ctx.stroke();
+  }
+
   const crownColors = season ? getSeasonalTreeCrown(season, variant) : ['#2d7a1e', '#3a8a2a', '#1e6a12', '#4a9a3a'];
   ctx.fillStyle = crownColors[variant % crownColors.length];
-  const crownR = ts * 0.28 + variant * 0.01 * ts;
-  ctx.beginPath();
-  ctx.arc(cx, cy - trunkH * 0.3, crownR, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = 'rgba(255,255,255,0.08)';
-  ctx.beginPath();
-  ctx.arc(cx - crownR * 0.2, cy - trunkH * 0.3 - crownR * 0.2, crownR * 0.5, 0, Math.PI * 2);
-  ctx.fill();
+  const crownR = ts * 0.28 * stageScale * winterLeafLoss + variant * 0.01 * ts;
+
+  if (stage === 0) {
+    // 幼苗：仅小圆球，无树冠层次
+    ctx.beginPath();
+    ctx.arc(0, -trunkH * 0.3, crownR * 0.7, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (stage === 1) {
+    // 幼树：单层树冠
+    ctx.beginPath();
+    ctx.arc(0, -trunkH * 0.3, crownR, 0, Math.PI * 2);
+    ctx.fill();
+    // 高光
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    ctx.beginPath();
+    ctx.arc(-crownR * 0.2, -trunkH * 0.3 - crownR * 0.2, crownR * 0.4, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (stage === 2) {
+    // 成熟：双层树冠
+    ctx.beginPath();
+    ctx.arc(0, -trunkH * 0.3, crownR, 0, Math.PI * 2);
+    ctx.fill();
+    // 第二层（偏移制造体积感）
+    ctx.fillStyle = crownColors[(variant + 1) % crownColors.length];
+    ctx.beginPath();
+    ctx.arc(crownR * 0.2, -trunkH * 0.5, crownR * 0.7, 0, Math.PI * 2);
+    ctx.fill();
+    // 高光
+    ctx.fillStyle = 'rgba(255,255,255,0.1)';
+    ctx.beginPath();
+    ctx.arc(-crownR * 0.25, -trunkH * 0.35 - crownR * 0.2, crownR * 0.45, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // 老树：三层树冠 + 更大体型
+    ctx.beginPath();
+    ctx.arc(0, -trunkH * 0.25, crownR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = crownColors[(variant + 1) % crownColors.length];
+    ctx.beginPath();
+    ctx.arc(crownR * 0.25, -trunkH * 0.5, crownR * 0.75, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = crownColors[(variant + 2) % crownColors.length];
+    ctx.beginPath();
+    ctx.arc(-crownR * 0.2, -trunkH * 0.55, crownR * 0.6, 0, Math.PI * 2);
+    ctx.fill();
+    // 高光
+    ctx.fillStyle = 'rgba(255,255,255,0.12)';
+    ctx.beginPath();
+    ctx.arc(-crownR * 0.3, -trunkH * 0.4, crownR * 0.5, 0, Math.PI * 2);
+    ctx.fill();
+    // 树洞（老树特征）
+    ctx.fillStyle = '#2a1808';
+    ctx.beginPath();
+    ctx.ellipse(trunkW * 0.1, 0, trunkW * 0.15, trunkH * 0.08, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
 }
 
 // =============================================================================
-// 河流瓦片渲染（三层宽度：主干/支流/细支流 + 水流纹理）
+// 河流瓦片渲染（三层宽度：主干/支流/细支流 + 水流纹理 + 异形拼图块）
 // =============================================================================
 
 /**
- * 绘制河流瓦片：根据宽度级别着色
+ * 绘制河流瓦片：根据宽度级别着色，使用异形拼图块多边形与四周统一
  * width 3=主干(最宽深蓝), 2=中支流, 1=细支流(最浅)
  */
 function drawRiverTileOnChunk(ctx, px, py, ts, seed, wx, wy) {
@@ -449,10 +361,33 @@ function drawRiverTileOnChunk(ctx, px, py, ts, seed, wx, wy) {
   const r = Math.round(deepR + (shalR - deepR) * t);
   const g = Math.round(deepG + (shalG - deepG) * t);
   const b = Math.round(deepB + (shalB - deepB) * t);
-  ctx.fillStyle = `rgb(${r},${g},${b})`;
+  const color = `rgb(${r},${g},${b})`;
+
+  // 先用底色填满整个方块，消除拼图曲线外的背景色透出
+  ctx.fillStyle = color;
   ctx.fillRect(px, py, ts, ts);
 
-  // 水流纹理：波纹线
+  // 异形拼图块多边形
+  const pts = getTileOutline(seed, wx, wy, ts);
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(px + pts[0][0], py + pts[0][1]);
+  for (let i = 1; i < pts.length; i++) {
+    ctx.lineTo(px + pts[i][0], py + pts[i][1]);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  // 水流纹理：波纹线（裁剪到多边形内）
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(px + pts[0][0], py + pts[0][1]);
+  for (let i = 1; i < pts.length; i++) {
+    ctx.lineTo(px + pts[i][0], py + pts[i][1]);
+  }
+  ctx.closePath();
+  ctx.clip();
+
   const rippleCount = info.width >= 3 ? 3 : info.width >= 2 ? 2 : 1;
   const rippleAlpha = 0.04 + (1 - t) * 0.06;
   ctx.strokeStyle = `rgba(255,255,255,${rippleAlpha.toFixed(3)})`;
@@ -465,17 +400,41 @@ function drawRiverTileOnChunk(ctx, px, py, ts, seed, wx, wy) {
     ctx.lineTo(px + ts - offset, ry);
     ctx.stroke();
   }
+  ctx.restore();
 }
 
 /**
  * 绘制河岸瓦片：根据上游地貌使用不同颜色（沙漠=绿洲, 平原=肥沃河岸, 等）
+ * 使用异形拼图块多边形与四周统一
  */
 function drawRiverBankTileOnChunk(ctx, px, py, ts, seed, wx, wy, season) {
   const color = getRiverbankColor(seed, wx, wy);
+
+  // 先用底色填满整个方块，消除拼图曲线外的背景色透出
   ctx.fillStyle = color;
   ctx.fillRect(px, py, ts, ts);
 
-  // 河岸斑驳纹理
+  // 异形拼图块多边形
+  const pts = getTileOutline(seed, wx, wy, ts);
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(px + pts[0][0], py + pts[0][1]);
+  for (let i = 1; i < pts.length; i++) {
+    ctx.lineTo(px + pts[i][0], py + pts[i][1]);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  // 河岸斑驳纹理（裁剪到多边形内）
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(px + pts[0][0], py + pts[0][1]);
+  for (let i = 1; i < pts.length; i++) {
+    ctx.lineTo(px + pts[i][0], py + pts[i][1]);
+  }
+  ctx.closePath();
+  ctx.clip();
+
   const h = hashCoordinate(seed, wx, wy, 1700);
   const parentBiome = getRiverbankParentBiome(seed, wx, wy);
 
@@ -507,6 +466,7 @@ function drawRiverBankTileOnChunk(ctx, px, py, ts, seed, wx, wy, season) {
       ctx.fill();
     }
   }
+  ctx.restore();
 }
 
 // ---- 装饰物绘制 ----
@@ -521,6 +481,12 @@ function drawDecorationsOnChunk(ctx, px, py, ts, seed, wx, wy) {
     drawBush(ctx, px, py, ts, variant);
   } else if (canHaveReed(seed, wx, wy)) {
     drawReed(ctx, px, py, ts, variant);
+  } else if (canHaveFlower(seed, wx, wy)) {
+    drawFlower(ctx, px, py, ts, seed, wx, wy, variant);
+  } else if (canHaveMushroom(seed, wx, wy)) {
+    drawMushroom(ctx, px, py, ts, variant);
+  } else if (canHaveFern(seed, wx, wy)) {
+    drawFern(ctx, px, py, ts, variant);
   }
 }
 
@@ -589,6 +555,127 @@ function drawReed(ctx, px, py, ts, variant) {
     ctx.beginPath();
     ctx.ellipse(cx + offsetX + sway * ts * 0.15, baseY - h, ts * 0.03, ts * 0.06, 0, 0, Math.PI * 2);
     ctx.fill();
+  }
+}
+
+// ---- 花卉绘制 ----
+function drawFlower(ctx, px, py, ts, seed, wx, wy, variant) {
+  const cx = px + ts / 2;
+  const cy = py + ts * 0.65;
+  const color = getFlowerColor(seed, wx, wy);
+  const stemH = ts * (0.15 + variant * 0.03);
+
+  // 茎
+  ctx.strokeStyle = '#4a8030';
+  ctx.lineWidth = ts * 0.015;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.quadraticCurveTo(cx + variant * ts * 0.02, cy - stemH * 0.5, cx + variant * ts * 0.03, cy - stemH);
+  ctx.stroke();
+
+  // 叶片
+  ctx.fillStyle = '#5a9038';
+  ctx.beginPath();
+  ctx.ellipse(cx - ts * 0.03, cy - stemH * 0.4, ts * 0.04, ts * 0.02, -0.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 花瓣（4-6瓣）
+  const petalCount = 4 + (variant % 3);
+  const petalR = ts * 0.04;
+  const fx = cx + variant * ts * 0.03;
+  const fy = cy - stemH;
+  ctx.fillStyle = color;
+  for (let i = 0; i < petalCount; i++) {
+    const angle = (i / petalCount) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.ellipse(
+      fx + Math.cos(angle) * petalR * 0.6,
+      fy + Math.sin(angle) * petalR * 0.6,
+      petalR * 0.5, petalR * 0.35,
+      angle, 0, Math.PI * 2
+    );
+    ctx.fill();
+  }
+
+  // 花心
+  ctx.fillStyle = '#f0e040';
+  ctx.beginPath();
+  ctx.arc(fx, fy, petalR * 0.3, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+// ---- 蘑菇绘制 ----
+function drawMushroom(ctx, px, py, ts, variant) {
+  const cx = px + ts / 2;
+  const cy = py + ts * 0.65;
+  const stemH = ts * (0.08 + variant * 0.02);
+  const capR = ts * (0.06 + variant * 0.015);
+
+  // 茎
+  ctx.fillStyle = '#e8d8b8';
+  ctx.fillRect(cx - capR * 0.3, cy - stemH, capR * 0.6, stemH);
+
+  // 菌盖
+  const capColors = ['#c04030', '#a03020', '#d05040', '#803020'];
+  ctx.fillStyle = capColors[variant % capColors.length];
+  ctx.beginPath();
+  ctx.ellipse(cx, cy - stemH, capR, capR * 0.7, 0, Math.PI, 0);
+  ctx.fill();
+
+  // 白色斑点
+  ctx.fillStyle = '#f0e8e0';
+  const spotCount = 2 + (variant % 2);
+  for (let i = 0; i < spotCount; i++) {
+    const sx = cx + (hashCoordinate(i, variant, 0, 100) % 100 - 50) * capR * 0.01;
+    const sy = cy - stemH - capR * 0.3 + (hashCoordinate(i, variant, 1, 100) % 100 - 50) * capR * 0.005;
+    ctx.beginPath();
+    ctx.arc(sx, sy, capR * 0.15, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// ---- 蕨类绘制 ----
+function drawFern(ctx, px, py, ts, variant) {
+  const cx = px + ts / 2;
+  const baseY = py + ts * 0.7;
+  const colors = ['#3a7a2a', '#2a6a1a', '#4a8a3a', '#3a7020'];
+  ctx.strokeStyle = colors[variant % colors.length];
+  ctx.lineWidth = ts * 0.025;
+
+  // 蕨叶：3-4 条从基部呈扇形展开的曲线
+  const frondCount = 3 + (variant % 2);
+  for (let i = 0; i < frondCount; i++) {
+    const angle = -Math.PI / 2 + (i - (frondCount - 1) / 2) * 0.5;
+    const len = ts * (0.18 + variant * 0.02);
+    const ex = cx + Math.cos(angle) * len;
+    const ey = baseY + Math.sin(angle) * len;
+
+    ctx.beginPath();
+    ctx.moveTo(cx, baseY);
+    ctx.quadraticCurveTo(
+      cx + Math.cos(angle) * len * 0.5 + (i % 2 ? ts * 0.01 : -ts * 0.01),
+      baseY + Math.sin(angle) * len * 0.5,
+      ex, ey
+    );
+    ctx.stroke();
+
+    // 小羽片
+    ctx.fillStyle = colors[variant % colors.length];
+    for (let j = 1; j < 4; j++) {
+      const t = j / 4;
+      const px2 = cx + (ex - cx) * t;
+      const py2 = baseY + (ey - baseY) * t;
+      const perpAngle = angle + Math.PI / 2;
+      const leafLen = ts * 0.025 * (1 - t * 0.5);
+      ctx.beginPath();
+      ctx.ellipse(px2 + Math.cos(perpAngle) * leafLen, py2 + Math.sin(perpAngle) * leafLen,
+        leafLen * 0.8, leafLen * 0.4, perpAngle, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(px2 - Math.cos(perpAngle) * leafLen, py2 - Math.sin(perpAngle) * leafLen,
+        leafLen * 0.8, leafLen * 0.4, perpAngle, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 }
 

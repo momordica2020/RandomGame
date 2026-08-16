@@ -139,6 +139,78 @@ export function beginFrame(seed) {
 }
 
 // =============================================================================
+// 颜色混合工具（用于生物群系边界的平滑过渡）
+// =============================================================================
+function hexToRgb(hex) {
+  const h = hex.replace('#', '');
+  return {
+    r: parseInt(h.substring(0, 2), 16),
+    g: parseInt(h.substring(2, 4), 16),
+    b: parseInt(h.substring(4, 6), 16),
+  };
+}
+
+function rgbToHex(r, g, b) {
+  const toHex = (v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+/**
+ * 获取瓦片与邻居生物群系混合后的颜色
+ * 在生物群系边界处，将自身颜色与邻居颜色按权重混合，形成自然过渡带
+ * 利用 frameCache 高效查询邻居 biome
+ */
+function getBiomeBlendColor(seed, x, y, baseColor, season) {
+  const myBiomeId = getBiome(seed, x, y).id;
+  const neighbors = [
+    [1, 0], [-1, 0], [0, 1], [0, -1],
+  ];
+
+  let blendR = 0, blendG = 0, blendB = 0;
+  let blendCount = 0;
+
+  for (const [dx, dy] of neighbors) {
+    const nBiome = getBiome(seed, x + dx, y + dy);
+    if (nBiome.id === myBiomeId) continue;
+
+    // 获取邻居代表色
+    let nColor;
+    const seasonVariants = season ? SEASONAL_COLOR_VARIANTS[season] : null;
+    if (seasonVariants && seasonVariants[nBiome.id]) {
+      const variants = seasonVariants[nBiome.id];
+      nColor = variants[hashCoordinate(seed, x + dx, y + dy, 999) % variants.length];
+    } else {
+      const variants = COLOR_VARIANTS[nBiome.id];
+      if (variants) {
+        nColor = variants[hashCoordinate(seed, x + dx, y + dy, 999) % variants.length];
+      } else {
+        nColor = nBiome.color;
+      }
+    }
+
+    const rgb = hexToRgb(nColor);
+    blendR += rgb.r;
+    blendG += rgb.g;
+    blendB += rgb.b;
+    blendCount++;
+  }
+
+  if (blendCount === 0) return baseColor;
+
+  // 与邻居平均色混合 20%，形成柔和过渡
+  blendR /= blendCount;
+  blendG /= blendCount;
+  blendB /= blendCount;
+  const base = hexToRgb(baseColor);
+  const t = 0.2;
+  return rgbToHex(
+    base.r + (blendR - base.r) * t,
+    base.g + (blendG - base.g) * t,
+    base.b + (blendB - base.b) * t,
+  );
+}
+
+// =============================================================================
 // 极低频大陆场（域扭曲 + 极低频）——集聚化参数
 // =============================================================================
 export function getContinentalness(seed, x, y) {
@@ -254,64 +326,70 @@ export function isNearRiver(seed, x, y, radius = 3) {
 }
 
 // =============================================================================
-// 拼图块边缘检测（根据邻居方块产生斜向轮廓变化）
-// 每个 tile 的四个角根据邻居地貌决定是否切角
-// 返回 4 个角的切角类型：0=无切角, 1=对角切, 2=小三角, 3=反向小三角
+// 拼图块边缘（共享边缘曲线，保证相邻方块互相镶嵌）
+// 相邻两个方块共享同一条边缘曲线，因此交界处完美贴合，形成复杂自然交界线
+// 所有生物群系（含河流、河岸、海洋）统一使用异形拼图块边缘
 // =============================================================================
 
 /**
- * 获取单个角的切角类型
- * 检查以该角为中心的 2x2 四个瓦片的地貌
- * diagDx, diagDy: 对角邻居的相对坐标 (-1 或 1)
+ * 生成一条边缘的偏移函数（返回 t∈[0,1] → 垂直偏移量，单位=瓦片）
+ * 边缘由规范坐标 (cx, cy) 唯一确定，
+ * 相邻两个方块都调用同一参数，故得到完全相同的曲线 → 互相镶嵌
  */
-function getCornerCutType(seed, x, y, diagDx, diagDy) {
-  const myBiome = getBiome(seed, x, y).id;
-  // 跳过河流/河岸，用上游地貌替代（河流不应影响大陆边缘形状）
-  const getEdgeBiome = (sx, sy) => {
-    const b = getBiome(seed, sx, sy).id;
-    if (b === 'river' || b === 'riverbank') return getRiverbankParentBiome(seed, sx, sy);
-    return b;
+function edgeOffsetFn(seed, cx, cy) {
+  const h1 = hashCoordinate(seed, cx, cy, 7000);
+  const h2 = hashCoordinate(seed, cx, cy, 7001);
+  const h3 = hashCoordinate(seed, cx, cy, 7002);
+  const bumps = h1 % 3; // 0=单个瘤, 1=双波峰, 2=复合波动
+  const sign = h2 % 2 === 0 ? 1 : -1;
+  const amp = sign * (0.14 + (h3 % 100) / 100 * 0.22); // 0.14~0.36（可正可负）
+  // 所有谐波在 t=0 和 t=1 处均为 0，保证曲线在方块角点精确汇合，实现无缝镶嵌
+  return (t) => {
+    if (bumps === 2) return amp * (Math.sin(Math.PI * t) * 0.5 + Math.sin(Math.PI * t * 3) * 0.5);
+    if (bumps === 1) return amp * Math.sin(Math.PI * t * 2) * 0.8;
+    return amp * Math.sin(Math.PI * t);
   };
-
-  const center = getEdgeBiome(x, y);
-  const orth1 = getEdgeBiome(x + diagDx, y);           // 水平邻居
-  const orth2 = getEdgeBiome(x, y + diagDy);           // 垂直邻居
-  const diag = getEdgeBiome(x + diagDx, y + diagDy);   // 对角邻居
-
-  // 统计与中心相同地貌的数量
-  const same = [orth1, orth2, diag].filter(b => b === center).length;
-
-  if (same === 3) return 0; // 全部相同，无切角
-
-  // 用确定性哈希决定切角样式（避免所有边界看起来一样）
-  const h = hashCoordinate(seed, x + diagDx * 100, y + diagDy * 100, 8000);
-  const style = h % 3;
-
-  if (same === 2) {
-    // 对角邻居不同，两个正交邻居相同 → 对角切
-    if (diag !== center) return 1; // 对角切（从中心向对角方向切掉）
-    // 对角相同，一个正交不同 → 小切角
-    return 2;
-  }
-  if (same === 1) {
-    // 只有一个邻居相同 → 大块切角
-    return 3;
-  }
-  // same === 0: 完全孤立 → 保留方块
-  return 0;
 }
 
 /**
- * 获取瓦片的四个角切角类型 [TL, TR, BL, BR]
- * 0=无切角, 1=对角切, 2=小三角, 3=反向小三角
+ * 生成方块的外轮廓点（局部坐标，相对方块左上角 0..ts，顺时针）
+ * 每条边都与相邻方块共享同一条曲线，从不同方向采样得到同一组点
+ * ts: 瓦片边长（像素）
  */
-export function getTileCorners(seed, x, y) {
-  return [
-    getCornerCutType(seed, x, y, -1, -1),  // TL
-    getCornerCutType(seed, x, y, 1, -1),   // TR
-    getCornerCutType(seed, x, y, -1, 1),   // BL
-    getCornerCutType(seed, x, y, 1, 1),    // BR
-  ];
+export function getTileOutline(seed, wx, wy, ts) {
+  const N = 8; // 每条边采样点数
+  const pts = [];
+  const add = (x, y) => pts.push([x, y]);
+
+  // 上边：规范 (wx, wy-1)，从左到右
+  const topOff = edgeOffsetFn(seed, wx, wy - 1);
+  for (let i = 0; i <= N; i++) {
+    const t = i / N;
+    add(t * ts, topOff(t) * ts);
+  }
+
+  // 右边：规范 (wx, wy)，从上到下
+  const rightOff = edgeOffsetFn(seed, wx, wy);
+  for (let i = 1; i <= N; i++) {
+    const t = i / N;
+    add(ts + rightOff(t) * ts, t * ts);
+  }
+
+  // 下边：规范 (wx, wy)，从右到左
+  const bottomOff = edgeOffsetFn(seed, wx, wy);
+  for (let i = 1; i <= N; i++) {
+    const t = 1 - i / N;
+    add(t * ts, ts + bottomOff(t) * ts);
+  }
+
+  // 左边：规范 (wx-1, wy)，从下到上
+  const leftOff = edgeOffsetFn(seed, wx - 1, wy);
+  for (let i = 1; i <= N; i++) {
+    const t = 1 - i / N;
+    add(leftOff(t) * ts, t * ts);
+  }
+
+  return pts;
 }
 
 // =============================================================================
@@ -404,32 +482,54 @@ export function getTreeVariant(seed, x, y) {
   return hashCoordinate(seed, x, y, 888) % 4;
 }
 
+// 树木生长阶段：0=幼苗, 1=幼树, 2=成熟, 3=老树
+export function getTreeGrowthStage(seed, x, y) {
+  const h = hashCoordinate(seed, x, y, 889);
+  const density = getTreeDensity(seed, x, y);
+  // 密度高的区域更多成熟/老树，密度低的区域更多幼苗
+  if (density > 0.7) {
+    // 森林核心：成熟/老树为主
+    return h % 10 < 3 ? 2 : 3;
+  } else if (density > 0.5) {
+    return h % 10 < 2 ? 0 : h % 10 < 5 ? 1 : 2;
+  } else {
+    // 边缘：更多幼苗/幼树
+    return h % 10 < 4 ? 0 : h % 10 < 7 ? 1 : 2;
+  }
+}
+
 // =============================================================================
 // 瓦片颜色
 // =============================================================================
 export function getTileColor(seed, x, y) {
   const biome = getBiome(seed, x, y);
+  // 河流和河岸保持原色，不与邻居混合（避免颜色污染水域）
+  if (biome.id === 'river' || biome.id === 'ocean') return biome.color;
   const variants = COLOR_VARIANTS[biome.id];
-  if (!variants) return biome.color;
-  const idx = hashCoordinate(seed, x, y, 999) % variants.length;
-  return variants[idx];
+  const baseColor = variants
+    ? variants[hashCoordinate(seed, x, y, 999) % variants.length]
+    : biome.color;
+  return getBiomeBlendColor(seed, x, y, baseColor, null);
 }
 
 export function getSeasonalTileColor(seed, x, y, season) {
   const biome = getBiome(seed, x, y);
   const biomeId = biome.id;
+  // 河流和海洋保持原色
+  if (biomeId === 'river' || biomeId === 'ocean') return biome.color;
 
   const seasonVariants = SEASONAL_COLOR_VARIANTS[season];
+  let baseColor;
   if (seasonVariants && seasonVariants[biomeId]) {
     const variants = seasonVariants[biomeId];
-    const idx = hashCoordinate(seed, x, y, 999) % variants.length;
-    return variants[idx];
+    baseColor = variants[hashCoordinate(seed, x, y, 999) % variants.length];
+  } else {
+    const variants = COLOR_VARIANTS[biomeId];
+    baseColor = variants
+      ? variants[hashCoordinate(seed, x, y, 999) % variants.length]
+      : biome.color;
   }
-
-  const variants = COLOR_VARIANTS[biomeId];
-  if (!variants) return biome.color;
-  const idx = hashCoordinate(seed, x, y, 999) % variants.length;
-  return variants[idx];
+  return getBiomeBlendColor(seed, x, y, baseColor, season);
 }
 
 export function getSeasonalTreeCrown(season, variant) {
@@ -592,6 +692,76 @@ export function canHaveReed(seed, x, y) {
 
   const h = hashCoordinate(seed, x, y, 1555);
   return (h % 100) < 40;
+}
+
+// 花卉：平原、稀树草原、河岸（春夏季更密集）
+export function canHaveFlower(seed, x, y) {
+  const biome = getBiome(seed, x, y);
+  const flowerBiomes = { plains: 0.12, savanna: 0.08, forest: 0.04, riverbank: 0.06, beach: 0.02 };
+  const prob = flowerBiomes[biome.id];
+  if (!prob) return false;
+  if (canHaveTree(seed, x, y)) return false;
+
+  const FLOWER_DIST = 2;
+  const cellX = Math.floor(x / FLOWER_DIST);
+  const cellY = Math.floor(y / FLOWER_DIST);
+  const localX = ((x % FLOWER_DIST) + FLOWER_DIST) % FLOWER_DIST;
+  const localY = ((y % FLOWER_DIST) + FLOWER_DIST) % FLOWER_DIST;
+  const candX = hashCoordinate(seed, cellX, cellY, 2000) % FLOWER_DIST;
+  const candY = hashCoordinate(seed, cellX, cellY, 2001) % FLOWER_DIST;
+  if (localX !== candX || localY !== candY) return false;
+
+  const h = hashCoordinate(seed, x, y, 2002);
+  return (h % 100) < (prob * 100);
+}
+
+// 蘑菇：森林、沼泽（阴暗潮湿处）
+export function canHaveMushroom(seed, x, y) {
+  const biome = getBiome(seed, x, y);
+  const mushBiomes = { forest: 0.06, swamp: 0.08, riverbank: 0.03 };
+  const prob = mushBiomes[biome.id];
+  if (!prob) return false;
+  if (canHaveTree(seed, x, y)) return false;
+
+  const MUSH_DIST = 3;
+  const cellX = Math.floor(x / MUSH_DIST);
+  const cellY = Math.floor(y / MUSH_DIST);
+  const localX = ((x % MUSH_DIST) + MUSH_DIST) % MUSH_DIST;
+  const localY = ((y % MUSH_DIST) + MUSH_DIST) % MUSH_DIST;
+  const candX = hashCoordinate(seed, cellX, cellY, 2100) % MUSH_DIST;
+  const candY = hashCoordinate(seed, cellX, cellY, 2101) % MUSH_DIST;
+  if (localX !== candX || localY !== candY) return false;
+
+  const h = hashCoordinate(seed, x, y, 2102);
+  return (h % 100) < (prob * 100);
+}
+
+// 蕨类：森林、沼泽（大型叶植物）
+export function canHaveFern(seed, x, y) {
+  const biome = getBiome(seed, x, y);
+  const fernBiomes = { forest: 0.10, swamp: 0.08, riverbank: 0.04, plains: 0.03 };
+  const prob = fernBiomes[biome.id];
+  if (!prob) return false;
+  if (canHaveTree(seed, x, y)) return false;
+
+  const FERN_DIST = 2;
+  const cellX = Math.floor(x / FERN_DIST);
+  const cellY = Math.floor(y / FERN_DIST);
+  const localX = ((x % FERN_DIST) + FERN_DIST) % FERN_DIST;
+  const localY = ((y % FERN_DIST) + FERN_DIST) % FERN_DIST;
+  const candX = hashCoordinate(seed, cellX, cellY, 2200) % FERN_DIST;
+  const candY = hashCoordinate(seed, cellX, cellY, 2201) % FERN_DIST;
+  if (localX !== candX || localY !== candY) return false;
+
+  const h = hashCoordinate(seed, x, y, 2202);
+  return (h % 100) < (prob * 100);
+}
+
+// 获取花卉颜色变体（确定性）
+export function getFlowerColor(seed, x, y) {
+  const h = hashCoordinate(seed, x, y, 2300);
+  const colors = ['#e04040', '#f0c020', '#e060c0', '#8040e0', '#f0f0f0', '#e08030'];
+  return colors[h % colors.length];
 }
 
 export function getDecorationVariant(seed, x, y) {

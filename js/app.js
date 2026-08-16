@@ -8,10 +8,11 @@ import { stringToSeed } from './prng.js';
 import { clearCache as clearNoiseCache } from './simplex-noise.js';
 import { getBiome, canHaveTree } from './biome-gen.js';
 import { clearCache as clearChunkCache, initWorker, requestChunkAsync, destroyWorker, CHUNK_SIZE } from './chunk-manager.js';
-import { getEntityAt, getEntityState } from './entity-manager.js';
+import { getEntityAt, getEntityState, setDeferUncachedBasePos, warmCycleBasePositions } from './entity-manager.js';
 import { setDelta, getDelta, clear as clearDeltas } from './delta-store.js';
 import * as TimeManager from './time-manager.js';
 import * as Renderer from './renderer.js';
+import { snapCamera, getTargetCamera } from './renderer.js';
 import { clearEcologyCache } from './ecology.js';
 
 let seed = 0;
@@ -24,6 +25,10 @@ let dragCamStartX = 0, dragCamStartY = 0;
 let preloadQueue = [];
 let preloadTimer = null;
 
+// 实体 basePos 预热定时器（大 tick 跳跃后按时间片预热，避免卡死）
+let entityWarmupTimer = null;
+const ENTITY_WARMUP_BUDGET = 200000; // 单次预热累计的随机游走步数上限
+
 // HUD 更新计时器（每 10 帧更新一次文本，减少 DOM 操作）
 let hudUpdateCounter = 0;
 const HUD_UPDATE_INTERVAL = 10;
@@ -35,8 +40,8 @@ export function init() {
   // 解析初始种子
   seed = stringToSeed(document.getElementById('seedInput').value);
 
-  // 初始相机位置
-  Renderer.setCamera(0, 0, 1.5);
+  // 初始相机位置（立即到位，无插值）
+  snapCamera(0, 0, 1.5);
 
   // 初始化 Worker（异步计算噪声）
   initWorker();
@@ -54,6 +59,40 @@ function eventToWorld(e) {
   return Renderer.screenToWorld(sx, sy);
 }
 
+/**
+ * 大 tick 跳跃后按时间片预热可见区域实体的 basePos。
+ * 预热期间未缓存的实体先在出生点占位渲染，随预热完成逐步恢复真实位置，
+ * 避免一次性重算上万步随机游走导致主线程卡死。
+ */
+function startEntityWarmup() {
+  if (entityWarmupTimer) {
+    clearTimeout(entityWarmupTimer);
+    entityWarmupTimer = null;
+  }
+  setDeferUncachedBasePos(true);
+
+  const { w, h } = Renderer.getCanvasSize();
+  const tl = Renderer.screenToWorld(0, 0);
+  const br = Renderer.screenToWorld(w, h);
+  const startX = Math.floor(tl.x);
+  const startY = Math.floor(tl.y);
+  const endX = Math.ceil(br.x);
+  const endY = Math.ceil(br.y);
+  const tick = TimeManager.getTick();
+
+  function warmOnce() {
+    // warmCycleBasePositions 读取模块级 seed，重新生成后需停止旧的预热
+    const more = warmCycleBasePositions(seed, startX, startY, endX, endY, tick, ENTITY_WARMUP_BUDGET);
+    if (more) {
+      entityWarmupTimer = setTimeout(warmOnce, 0);
+    } else {
+      entityWarmupTimer = null;
+      setDeferUncachedBasePos(false);
+    }
+  }
+  warmOnce();
+}
+
 function setupUI() {
   const canvas = document.getElementById('gameCanvas');
 
@@ -67,6 +106,12 @@ function setupUI() {
     clearNoiseCache();
     clearChunkCache();
     clearEcologyCache();
+    // 停止可能进行中的实体预热
+    if (entityWarmupTimer) {
+      clearTimeout(entityWarmupTimer);
+      entityWarmupTimer = null;
+    }
+    setDeferUncachedBasePos(false);
     document.getElementById('btnPause').textContent = '⏸';
     document.getElementById('btnRewind').classList.remove('active');
     TimeManager.setDirection(1);
@@ -125,6 +170,8 @@ function setupUI() {
     if (typeof Renderer.resetEcoCache === 'function') {
       Renderer.resetEcoCache();
     }
+    // 大 tick 跳跃后按时间片预热实体 basePos，避免随机游走重算导致卡死
+    startEntityWarmup();
   });
 
   // 生态可视化开关
@@ -157,11 +204,12 @@ function setupUI() {
     if (isDragging) {
       const dx = e.clientX - dragStartX;
       const dy = e.clientY - dragStartY;
-      const ts = Renderer.getCamera().zoom * 32;
+      const tCam = getTargetCamera();
+      const ts = tCam.zoom * 32;
       Renderer.setCamera(
         dragCamStartX - dx / ts,
         dragCamStartY - dy / ts,
-        Renderer.getCamera().zoom
+        tCam.zoom
       );
     }
     updateTooltip(e);
@@ -178,11 +226,11 @@ function setupUI() {
     }
   });
 
-  // 滚轮缩放（带防抖优化）
+  // 滚轮缩放（基于目标值累乘，平滑插值在渲染层完成）
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
-    const cam = Renderer.getCamera();
-    const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
+    const cam = getTargetCamera();
+    const zoomFactor = e.deltaY < 0 ? 1.15 : 0.87;
     const newZoom = Math.max(0.1, Math.min(5, cam.zoom * zoomFactor));
     Renderer.setCamera(cam.x, cam.y, newZoom);
 
@@ -244,7 +292,7 @@ function updateTooltip(e) {
   const entity = getEntityAt(seed, gx, gy);
   if (entity && !delta) {
     const state = getEntityState(seed, entity.entityId, tick, entity.baseX, entity.baseY, entity.type);
-    const phaseLabel = { eating: '吃草', hunting: '捕猎', moving: '移动', blocked: '受阻' }[state.phase] || state.phase;
+    const phaseLabel = { eating: '吃草', hunting: '捕猎', moving: '移动', blocked: '受阻', perching: '栖息', drifting: '漂浮', flying: '飞翔', swimming: '游弋' }[state.phase] || state.phase;
     label += ` | ${entity.type.label}(${phaseLabel})`;
   }
 
@@ -281,15 +329,19 @@ function handleClick(e) {
   }
 }
 
-// 在目标位置周围 3×3 区域搜索最近的实体
+// 在目标位置周围搜索最近的实体
+// 搜索范围扩大到 5×5，因为动物会周期性漫游到出生点附近
 function findEntityNear(seed, gx, gy, tick) {
   let best = null;
   let bestDist = Infinity;
-  const centerX = gx + 0.5;
-  const centerY = gy + 0.5;
+  const clickX = gx + 0.5;
+  const clickY = gy + 0.5;
+  // 点击容差：动物大小 + 1 格（世界单位）
+  const CLICK_TOLERANCE = 1.5;
 
-  for (let dx = -1; dx <= 1; dx++) {
-    for (let dy = -1; dy <= 1; dy++) {
+  const SEARCH_RADIUS = 5;
+  for (let dx = -SEARCH_RADIUS; dx <= SEARCH_RADIUS; dx++) {
+    for (let dy = -SEARCH_RADIUS; dy <= SEARCH_RADIUS; dy++) {
       const nx = gx + dx;
       const ny = gy + dy;
       const entity = getEntityAt(seed, nx, ny);
@@ -298,9 +350,11 @@ function findEntityNear(seed, gx, gy, tick) {
       const state = getEntityState(seed, entity.entityId, tick, entity.baseX, entity.baseY, entity.type);
       if (!state) continue;
 
-      // 计算实体实际位置与点击位置的距离
-      const dist = Math.hypot(state.x - centerX, state.y - centerY);
-      if (dist < bestDist) {
+      // 计算实体实际渲染位置与点击位置的距离
+      const dist = Math.hypot(state.x - clickX, state.y - clickY);
+      // 用动物 size 作为命中半径，外加点击容差
+      const hitRadius = (entity.type.size || 0.5) + CLICK_TOLERANCE;
+      if (dist < hitRadius && dist < bestDist) {
         bestDist = dist;
         best = { entity, gx: nx, gy: ny, state };
       }
@@ -375,9 +429,13 @@ function updateEntityInfoPanel(clickEvent) {
   panel.style.top = top + 'px';
 
   // 状态标签
-  const phaseLabels = { eating: '吃草', hunting: '捕猎', moving: '移动中', blocked: '受阻' };
+  const phaseLabels = { eating: '吃草', hunting: '捕猎', moving: '移动中', blocked: '受阻', perching: '栖息', drifting: '漂浮', flying: '飞翔中', swimming: '游弋中' };
   const phaseLabel = phaseLabels[state.phase] || state.phase;
-  const phaseColor = state.phase === 'eating' ? '#80c060' : state.phase === 'hunting' ? '#e07030' : state.phase === 'moving' ? '#60c0ff' : '#ff8060';
+  const phaseColor = state.phase === 'eating' ? '#80c060'
+    : state.phase === 'hunting' ? '#e07030'
+    : (state.phase === 'moving' || state.phase === 'flying' || state.phase === 'swimming') ? '#60c0ff'
+    : (state.phase === 'perching' || state.phase === 'drifting') ? '#c0a060'
+    : '#ff8060';
 
   // 标题
   document.getElementById('entityInfoTitle').innerHTML =
@@ -503,7 +561,7 @@ function startLoop() {
 
       // LOD 指示器
       const zoom = Renderer.getCamera().zoom;
-      const lodLabel = zoom < 0.4 ? '宏观' : zoom < 0.6 ? '中观' : '微观';
+      const lodLabel = zoom < 0.38 ? '宏观' : zoom < 0.45 ? '过渡' : zoom < 0.6 ? '中观' : '微观';
       info.textContent = `拖拽平移 | 滚轮缩放 | 点击动物查看详情 | LOD: ${lodLabel} (${zoom.toFixed(2)}x)`;
 
       // 更新动物信息面板位置（跟随实体移动）
@@ -543,7 +601,7 @@ function startLoop() {
       tickDisplay.textContent = `Tick: ${tick}`;
       btnPause.textContent = TimeManager.isPlaying() ? '⏸' : '▶';
       const zoom = Renderer.getCamera().zoom;
-      const lodLabel = zoom < 0.4 ? '宏观' : zoom < 0.6 ? '中观' : '微观';
+      const lodLabel = zoom < 0.38 ? '宏观' : zoom < 0.45 ? '过渡' : zoom < 0.6 ? '中观' : '微观';
       info.textContent = `拖拽平移 | 滚轮缩放 | 点击动物查看详情 | LOD: ${lodLabel} (${zoom.toFixed(2)}x)`;
       Renderer.render(seed, tick);
     }
