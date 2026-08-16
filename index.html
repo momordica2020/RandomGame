@@ -31,6 +31,7 @@
   <span class="toggle-group">
     <button id="btnToggleEco" title="生态可视化（红白球）">🌿 生态</button>
     <button id="btnToggleWeather" title="天气效果（雨/雪）" class="active">🌧 天气</button>
+    <button id="btnToggleAudio" title="音乐/音效开关" class="active">🔊 音效</button>
   </span>
 </div>
 
@@ -47,7 +48,7 @@
   <div id="hudEco" class="hud-row" style="margin-top:4px;border-top:1px solid rgba(123,79,191,0.3);padding-top:4px;">湿度:50% 植被:60% 草地 兔:2.0 狼:0.3</div>
 </div>
 
-<div id="info">拖拽平移 | 滚轮缩放 | 点击动物查看详情</div>
+<div id="info">拖拽平移 | 滚轮缩放 | 点击动植物查看详情</div>
 <div id="tooltip"></div>
 
 <!-- 动物信息面板 -->
@@ -55,6 +56,13 @@
   <div id="entityInfoTitle"></div>
   <div id="entityInfoBody"></div>
   <div id="entityInfoClose" title="关闭">✕</div>
+</div>
+
+<!-- 植物信息面板 -->
+<div id="plantInfo" style="display:none;">
+  <div id="plantInfoTitle"></div>
+  <div id="plantInfoBody"></div>
+  <div id="plantInfoClose" title="关闭">✕</div>
 </div>
 
 <script type="module" src="js/main.js"></script>

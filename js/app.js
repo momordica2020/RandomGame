@@ -6,7 +6,7 @@
 
 import { stringToSeed } from './prng.js';
 import { clearCache as clearNoiseCache } from './simplex-noise.js';
-import { getBiome, canHaveTree } from './biome-gen.js';
+import { getBiome, canHaveTree, getPlantInfo } from './biome-gen.js';
 import { clearCache as clearChunkCache, initWorker, requestChunkAsync, destroyWorker, CHUNK_SIZE } from './chunk-manager.js';
 import { getEntityAt, getEntityState, setDeferUncachedBasePos, warmCycleBasePositions } from './entity-manager.js';
 import { setDelta, getDelta, clear as clearDeltas } from './delta-store.js';
@@ -14,6 +14,7 @@ import * as TimeManager from './time-manager.js';
 import * as Renderer from './renderer.js';
 import { snapCamera, getTargetCamera } from './renderer.js';
 import { clearEcologyCache } from './ecology.js';
+import { initAudio, updateAudio, updateAmbience, destroyAudio, setVolume, playSfx } from './audio.js';
 
 let seed = 0;
 let animationId = null;
@@ -100,6 +101,7 @@ function setupUI() {
   document.getElementById('btnRegen').addEventListener('click', () => {
     const seedStr = document.getElementById('seedInput').value;
     seed = stringToSeed(seedStr);
+    playSfx('click', 0.6);
     TimeManager.setTick(0);
     TimeManager.play();
     clearDeltas();
@@ -188,8 +190,21 @@ function setupUI() {
     btnToggleWeather.classList.toggle('active', on);
   });
 
-  // Canvas 交互: 拖拽平移 + 点击破坏
+  // 音效开关
+  let audioOn = true;
+  const btnToggleAudio = document.getElementById('btnToggleAudio');
+  btnToggleAudio.addEventListener('click', () => {
+    audioOn = !audioOn;
+    btnToggleAudio.classList.toggle('active', audioOn);
+    btnToggleAudio.textContent = audioOn ? '🔊 音效' : '🔇 静音';
+    setVolume(audioOn ? 0.6 : 0);
+  });
+
+  // Canvas 交互: 拖拽平移 + 点击破坏 + 音频初始化
   canvas.addEventListener('mousedown', (e) => {
+    // 首次用户交互时初始化音频（满足浏览器自动播放策略）
+    initAudio();
+
     if (e.button === 0) {
       isDragging = true;
       dragStartX = e.clientX;
@@ -280,12 +295,29 @@ function schedulePreload() {
   }, 150);
 }
 
+/**
+ * 每帧更新音频四层：天气音效 + 生物群系环境音 + BGM + 音效
+ * 以镜头中心所在的生物群系/天气/昼夜驱动
+ */
+function updateAudioLayers(tick) {
+  const cam = Renderer.getCamera();
+  const camX = Math.floor(cam.x);
+  const camY = Math.floor(cam.y);
+  const cal = TimeManager.getCalendar(tick);
+  const night = cal.dayPhase.id === 'night' || cal.dayPhase.id === 'predawn';
+  const weather = TimeManager.getWeather(seed, camX, camY, tick);
+  const biome = getBiome(seed, camX, camY);
+  updateAudio(weather.id);            // Layer 1: 天气（合成）
+  updateAmbience(biome.id, night, weather.id); // Layer 2+3: 环境音 + BGM
+}
+
 function updateTooltip(e) {
   const world = eventToWorld(e);
   const gx = Math.floor(world.x);
   const gy = Math.floor(world.y);
   const biome = getBiome(seed, gx, gy);
   const tick = TimeManager.getTick();
+  const season = TimeManager.getCalendar(tick).season ? TimeManager.getCalendar(tick).season.id : null;
   const delta = getDelta(gx, gy, tick);
 
   let label = delta ? delta.newType.label : biome.label;
@@ -294,6 +326,13 @@ function updateTooltip(e) {
     const state = getEntityState(seed, entity.entityId, tick, entity.baseX, entity.baseY, entity.type);
     const phaseLabel = { eating: '吃草', hunting: '捕猎', moving: '移动', blocked: '受阻', perching: '栖息', drifting: '漂浮', flying: '飞翔', swimming: '游弋' }[state.phase] || state.phase;
     label += ` | ${entity.type.label}(${phaseLabel})`;
+  }
+
+  // 植物信息（无动物、无树木遮挡时）
+  const plant = getPlantInfo(seed, gx, gy, tick, season);
+  if (plant && !entity && !delta && !canHaveTree(seed, gx, gy)) {
+    const stageLabels = ['幼苗', '生长', '成熟', '凋零'];
+    label += ` | ${plant.label}(${plant.status}·${stageLabels[plant.growthStage]})`;
   }
 
   const tooltip = document.getElementById('tooltip');
@@ -312,19 +351,33 @@ function handleClick(e) {
   const delta = getDelta(gx, gy, tick);
   if (delta) return;
 
-  // 检查点击位置周围 3×3 区域是否有动物（扩大碰撞检测范围）
+  // 检查点击位置周围是否有动物（扩大碰撞检测范围）
   const entity = findEntityNear(seed, gx, gy, tick);
   if (entity) {
+    hidePlantInfo();
     showEntityInfo(entity.entity, entity.gx, entity.gy, e);
     return;
   }
 
-  // 点击空白处关闭动物面板
+  // 非树木瓦片：若长有植物则显示植物信息面板（类似动物的查看方式）
+  if (!canHaveTree(seed, gx, gy)) {
+    const season = TimeManager.getCalendar(tick).season ? TimeManager.getCalendar(tick).season.id : null;
+    const plant = getPlantInfo(seed, gx, gy, tick, season);
+    if (plant) {
+      hideEntityInfo();
+      showPlantInfo(plant, gx, gy, e);
+      return;
+    }
+  }
+
+  // 点击空白处关闭面板
   hideEntityInfo();
+  hidePlantInfo();
 
   if (canHaveTree(seed, gx, gy)) {
     const STUMP = { id: 'stump', color: '#8b6914', label: '树桩' };
     setDelta(gx, gy, tick, STUMP);
+    playSfx('chop', 0.85);
     flashCell(gx, gy);
   }
 }
@@ -464,7 +517,82 @@ document.getElementById('entityInfoClose').addEventListener('click', (e) => {
 
 // ESC 关闭
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') hideEntityInfo();
+  if (e.key === 'Escape') {
+    hideEntityInfo();
+    hidePlantInfo();
+  }
+});
+
+// =============================================================================
+// 植物信息面板（点击植物查看生长阶段与季节状态，类似动物）
+// =============================================================================
+let selectedPlant = null; // 当前选中的植物 { gx, gy }
+
+// 各植物类型颜色圆点（与渲染配色一致）
+const PLANT_COLORS = {
+  bush: '#5a8a30', flower: '#e060c0', mushroom: '#c04030', fern: '#3a7a2a',
+  reed: '#5a7a3a', cactus: '#4a7a3a', rock: '#8a8a85', grass: '#6a9a40',
+};
+
+function showPlantInfo(plant, gx, gy, e) {
+  selectedPlant = { gx, gy };
+  updatePlantInfoPanel();
+  document.getElementById('plantInfo').style.display = 'block';
+}
+
+function hidePlantInfo() {
+  selectedPlant = null;
+  document.getElementById('plantInfo').style.display = 'none';
+}
+
+function updatePlantInfoPanel() {
+  if (!selectedPlant) return;
+  const { gx, gy } = selectedPlant;
+  const tick = TimeManager.getTick();
+  const season = TimeManager.getCalendar(tick).season ? TimeManager.getCalendar(tick).season.id : null;
+  const plant = getPlantInfo(seed, gx, gy, tick, season);
+  if (!plant) {
+    hidePlantInfo();
+    return;
+  }
+
+  const panel = document.getElementById('plantInfo');
+  const canvas = document.getElementById('gameCanvas');
+  const rect = canvas.getBoundingClientRect();
+
+  // 植物静止于所在瓦片中心，用瓦片中心定位面板
+  const sp = Renderer.worldToScreen(gx + 0.5, gy + 0.5);
+  let left = rect.left + sp.x + 20;
+  let top = rect.top + sp.y - 60;
+
+  // 防止面板超出屏幕
+  if (left + 200 > window.innerWidth) left = rect.left + sp.x - 220;
+  if (top < 10) top = 10;
+  if (top + 180 > window.innerHeight) top = window.innerHeight - 190;
+
+  panel.style.left = left + 'px';
+  panel.style.top = top + 'px';
+
+  // 生长阶段标签与颜色
+  const stageLabels = ['幼苗', '生长', '成熟', '凋零'];
+  const stageColors = ['#80c060', '#a0d080', '#e0e060', '#a09080'];
+  const stageLabel = stageLabels[plant.growthStage] || '未知';
+  const stageColor = stageColors[plant.growthStage] || '#80c060';
+
+  document.getElementById('plantInfoTitle').innerHTML =
+    `<span style="color:${PLANT_COLORS[plant.type] || '#6aaa40'};">●</span> ${plant.label}`;
+
+  document.getElementById('plantInfoBody').innerHTML =
+    `<span class="label">网格坐标</span> <span class="value">(${gx}, ${gy})</span><br>` +
+    `<span class="label">生长阶段</span> <span class="value" style="color:${stageColor}">${stageLabel}</span><br>` +
+    `<span class="label">季节状态</span> <span class="value">${plant.status}</span><br>` +
+    `<span class="label">茂密程度</span> <span class="value">${(plant.density * 100).toFixed(0)}%</span>`;
+}
+
+// 关闭按钮
+document.getElementById('plantInfoClose').addEventListener('click', (e) => {
+  e.stopPropagation();
+  hidePlantInfo();
 });
 
 // =============================================================================
@@ -562,10 +690,14 @@ function startLoop() {
       // LOD 指示器
       const zoom = Renderer.getCamera().zoom;
       const lodLabel = zoom < 0.38 ? '宏观' : zoom < 0.45 ? '过渡' : zoom < 0.6 ? '中观' : '微观';
-      info.textContent = `拖拽平移 | 滚轮缩放 | 点击动物查看详情 | LOD: ${lodLabel} (${zoom.toFixed(2)}x)`;
+      info.textContent = `拖拽平移 | 滚轮缩放 | 点击动植物查看详情 | LOD: ${lodLabel} (${zoom.toFixed(2)}x)`;
 
-      // 更新动物信息面板位置（跟随实体移动）
+      // 更新动物/植物信息面板位置（跟随实体移动或随季节变化）
       if (selectedEntity) updateEntityInfoPanel();
+      if (selectedPlant) updatePlantInfoPanel();
+
+      // 音频分层跟随镜头生物群系/天气/昼夜
+      updateAudioLayers(tick);
 
       Renderer.render(seed, tick);
     }
@@ -602,7 +734,8 @@ function startLoop() {
       btnPause.textContent = TimeManager.isPlaying() ? '⏸' : '▶';
       const zoom = Renderer.getCamera().zoom;
       const lodLabel = zoom < 0.38 ? '宏观' : zoom < 0.45 ? '过渡' : zoom < 0.6 ? '中观' : '微观';
-      info.textContent = `拖拽平移 | 滚轮缩放 | 点击动物查看详情 | LOD: ${lodLabel} (${zoom.toFixed(2)}x)`;
+      info.textContent = `拖拽平移 | 滚轮缩放 | 点击动植物查看详情 | LOD: ${lodLabel} (${zoom.toFixed(2)}x)`;
+      updateAudioLayers(tick);
       Renderer.render(seed, tick);
     }
   }, FRAME_TIME);

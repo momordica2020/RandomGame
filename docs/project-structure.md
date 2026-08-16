@@ -4,9 +4,10 @@
 
 基于纯确定性哈希与状态机的 2D 网格沙盒游戏。世界的一切由全局 Seed + 空间坐标 (x, y) + 全局 Tick 的纯数学函数决定，实现零数组存储、无限大地图、可倒带与快进的时间轴。
 
-- **技术栈**: 原生 HTML/CSS/JS，ES Modules，Canvas 2D
+- **技术栈**: 原生 HTML/CSS/JS，ES Modules，Canvas 2D，Web Audio API
 - **运行方式**: 直接双击 `index.html` 或托管到任意静态服务器（如 GitHub Pages）
-- **核心原则**: 绝对确定性（禁止 `Math.random()`，一切通过哈希计算）
+- **核心原则**: 绝对确定性（禁止 `Math.random()`，一切通过哈希计算；
+  唯一例外是 `js/audio.js` 音频表现层）
 
 ---
 
@@ -15,19 +16,41 @@
 ```
 RandomGame/
 ├── index.html                  # 页面入口（仅 HTML 结构）
+├── README.md                   # 项目说明（操作/生物群系/音频/资源）
+├── .gitignore
 ├── css/
 │   └── style.css               # 全局样式
 ├── js/
 │   ├── main.js                 # 启动入口
 │   ├── prng.js                 # 模块 1: 确定性哈希与伪随机数生成器
-│   ├── simplex-noise.js        # 模块 2: 2D 单纯形噪声
-│   ├── biome-gen.js            # 模块 3: 多维噪声地貌生成系统
-│   ├── chunk-manager.js        # 模块 4: 16x16 Chunk 离屏预渲染
+│   ├── simplex-noise.js        # 模块 2: 2D 单纯形噪声 + fBm + 域扭曲
+│   ├── biome-gen.js            # 模块 3: 生物群系地貌 + 河流 + 树木 + 植物簇
+│   ├── chunk-manager.js        # 模块 4: 16x16 Chunk 离屏预渲染 + Worker
 │   ├── entity-manager.js       # 模块 5: 确定性实体相位推演
 │   ├── delta-store.js          # 模块 6: 玩家扰动字典
-│   ├── time-manager.js         # 模块 7: 全局 Tick 控制器
-│   ├── renderer.js             # 模块 8: Chunk 管线渲染器
-│   └── app.js                  # 模块 9: 主程序入口（UI 交互 + 游戏循环）
+│   ├── time-manager.js         # 模块 7: Tick 控制器 + 日历/季节/天气
+│   ├── renderer.js             # 模块 8: LOD 渲染管线 + 昼夜/天气粒子
+│   ├── ecology.js              # 模块 9: 生态演化自动机
+│   ├── audio.js                # 模块 10: 四层音频系统（环境音+BGM+音效）
+│   ├── worker.js               # 模块 11: Web Worker 噪声计算
+│   └── app.js                  # 模块 12: 主程序入口（UI + 游戏循环）
+├── assets/
+│   └── audio/                  # CC0 音频素材（详见 CREDITS.md）
+│       ├── bgm/                #   音乐循环（5 首）
+│       ├── ambience/           #   生物群系环境音循环（6 条）
+│       ├── sfx/                #   一次性音效（2 个）
+│       ├── CREDITS.md          #   来源与许可
+│       └── LICENSE-kenney.txt  #   Kenney CC0 许可原文
+├── tools/                      # 资源抓取与开发工具脚本
+│   ├── server.js               #   零依赖静态预览服务器
+│   ├── test-audio.js           #   音频素材完整性 + 音轨映射校验
+│   ├── fetch-assets.js         #   重新下载全部音频素材
+│   ├── fetch-urls.js           #   抓取 Kenney 音频包链接
+│   ├── fetch-zips.js           #   抓取多个 Kenney 包的 zip 链接
+│   ├── oga-search.js           #   OpenGameArt CC0 条目搜索
+│   ├── oga-page.js             #   OpenGameArt 条目详情（许可+文件）
+│   ├── download.js             #   通用下载器（重定向+进度）
+│   └── check-sizes.js          #   批量 HEAD 检查
 └── docs/
     └── project-structure.md    # 本文档
 ```
@@ -37,25 +60,28 @@ RandomGame/
 ## 模块依赖图
 
 ```
-                         main.js
-                           │
-                         app.js
-                    ┌──────┼──────────┬──────────────┬──────────────┐
-                    │      │          │              │              │
-              renderer.js  │    time-manager.js  delta-store.js  biome-gen.js
-              ┌──┼──────┐  │                                    ┌──┴────┐
-              │  │      │  │                                    │       │
-    chunk-manager│ entity-manager                          simplex-noise  prng.js
-              │  │      │  │                                    │       │
-              │  │      │  │                                    └──┬────┘
-              │  │      │  └──────── prng.js ─────────────────────┘
-              │  │      │
-              └──┼──────┴─────── biome-gen.js
-                 │
-                 └─────────────── biome-gen.js
+                              main.js
+                                 │
+                              app.js
+              ┌──────┬───────────┼──────────────┬─────────────┐
+              │      │           │              │             │
+          renderer.js │    time-manager.js  delta-store.js  audio.js
+         ┌────┼────┐  │           │              │             │
+         │    │    │  │     ┌─────┴─────┐        │             │
+   chunk-   │  ecology │  biome-gen.js  │        │             │
+   manager  │    │     │  ┌────┴────┐   │        │             │
+      │     │    │     └──┤ simplex │   │        │             │
+      │     │    │        │  noise  │   │        │             │
+      │     │    │        └────┬────┘   │        │             │
+      │     │    │             │        │        │             │
+      ├─ worker.js             └────── prng.js ──┘             │
+      │                                                        │
+      └──────────── biome-gen.js (树/植物/瓦片颜色)             │
+                                                                │
+                          entity-manager ── biome-gen ── prng   │
 ```
 
-依赖方向：上层依赖下层，无循环依赖。
+依赖方向：上层依赖下层，无循环依赖。`worker.js` 与主线程共享 `biome-gen.js`。
 
 ---
 
@@ -65,246 +91,167 @@ RandomGame/
 
 **依赖**: 无
 
-**职责**: 提供所有确定性随机数生成能力，是整个项目的数学基础。
-
 | 导出函数 | 说明 |
 |---|---|
-| `stringToSeed(str)` | FNV-1a 哈希，将字符串转为 uint32 种子 |
-| `hashCoordinate(seed, x, y, salt)` | MurmurHash3 风格混合哈希，坐标→uint32 |
-| `splitMix32(state)` | SplitMix32 伪随机数生成器，返回 `{value, next}` |
-| `randInt(seed, x, y, salt, min, max)` | 从坐标哈希生成 [min, max] 随机整数 |
-| `randFloat(seed, x, y, salt)` | 从坐标哈希生成 [0, 1) 浮点数 |
-| `randAngle(seed, x, y, salt)` | 从坐标哈希生成 [0, 2π) 随机角度 |
+| `stringToSeed(str)` | FNV-1a 哈希，字符串 → uint32 种子 |
+| `hashCoordinate(seed, x, y, salt)` | MurmurHash3 风格混合哈希 |
+| `splitMix32(state)` | SplitMix32 PRNG |
+| `randInt / randFloat / randAngle` | 坐标哈希派生随机量 |
 
-**核心约束**: 严禁使用 `Math.random()`，所有随机性必须通过坐标哈希确定。
-
----
+**核心约束**: 严禁 `Math.random()`（音频模块除外）。
 
 ### 模块 2: SimplexNoise (`js/simplex-noise.js`)
 
-**依赖**: `prng.js` (hashCoordinate, splitMix32)
-
-**职责**: 生成确定性 2D 单纯形噪声和分形布朗运动，为地形生成提供连续噪声场。
-
 | 导出函数 | 说明 |
 |---|---|
-| `noise2D(seed, x, y)` | 2D 单纯形噪声，返回 [-1, 1] |
-| `fbm(seed, x, y, octaves, lacunarity, gain)` | 分形布朗运动，多层噪声叠加 |
-| `clearCache()` | 清空排列缓存（种子变更时调用） |
-
-**实现细节**:
-- 使用 3D 梯度向量做 2D 噪声（经典 Simplex 实现）
-- 排列表通过 PRNG 确定性洗牌生成，缓存最近使用的种子
-- fBm 默认 4 层 octave，lacunarity=2.0，gain=0.5
-
----
+| `noise2D(seed, x, y)` | 2D 单纯形噪声 [-1, 1] |
+| `fbm(seed, x, y, octaves, lacunarity, gain)` | 分形布朗运动 |
+| `domainWarp(seed, x, y, warpScale, warpStrength)` | 域扭曲 |
+| `ridgedNoise / ridgedFbm` | 山脊噪声 |
+| `warpedFbm` | 扭曲 fBm（大陆/湿度场用） |
+| `clearCache()` | 清空排列缓存 |
 
 ### 模块 3: BiomeGen (`js/biome-gen.js`)
 
-**依赖**: `simplex-noise.js` (fbm), `prng.js` (hashCoordinate)
+**依赖**: `simplex-noise.js`, `prng.js`
 
-**职责**: 使用 3 维噪声（大陆度、温度、湿度）判定 6 种地貌，提供瓦片颜色和树木生成。
+**11 种生物群系**（`BIOMES` 常量）: OCEAN, BEACH, DESERT, SAVANNA, PLAINS,
+FOREST, SWAMP, TUNDRA, MOUNTAIN, RIVER, RIVERBANK。
 
 | 导出 | 说明 |
 |---|---|
-| `BIOMES` | 六种地貌常量：OCEAN, BEACH, DESERT, PLAINS, FOREST, MOUNTAIN |
-| `beginFrame(seed)` | 帧开始，初始化帧缓存 |
-| `getContinentalness(seed, x, y)` | 大陆度，[-1, 1]，决定陆地/海洋分布 |
-| `getTemperature(seed, x, y)` | 温度，[-1, 1]，叠加纬度梯度 |
-| `getHumidity(seed, x, y)` | 湿度，[-1, 1]，纯噪声 |
-| `getBiome(seed, x, y)` | 获取坐标的地貌类型（纯函数） |
-| `getTileColor(seed, x, y)` | 获取瓦片颜色（带色板变体） |
-| `canHaveTree(seed, x, y)` | 判断坐标是否可以有树（概率+邻域约束） |
-| `getTreeVariant(seed, x, y)` | 获取树的确定性外观变体 (0-3) |
+| `getContinentalness / getTemperature / getHumidity` | 大陆度/温度（纬度梯度）/湿度三场 |
+| `getBiome(seed, x, y)` | 地貌判定（河流优先 → 大陆度/温度/湿度阈值） |
+| `getTileColor / getSeasonalTileColor` | 瓦片颜色（色板变体 + 边界混合 + 雪峰） |
+| `getRiverInfo / isRiver / isRiverBank / isNearRiver` | 树枝状河流（主干/支流/细支流三级） |
+| `getRiverbankColor / getRiverbankParentBiome` | 河岸随上游地貌变色（沙漠绿洲） |
+| `canHaveTree / getTreeVariant / getTreeKind / getTreeGrowthStage` | 树木（密度掩码+泊松采样；生物群系专属树形） |
+| `getTileOutline(seed, wx, wy, ts)` | 拼图块边缘曲线（相邻方块共享镶嵌） |
+| `isSnowPeak(seed, x, y)` | 雪峰判定（山地 + 海拔高于雪线 + 抖动） |
+| `getPlantClusterType / Density / Variant / ...` | 植物簇系统（9×9 连片单种植被） |
+| `getPlantGrowthStage / getPlantInfo` | 植物生长周期与信息面板数据 |
+| `getVoronoiSite / isVillageSite / getVillageInfluence` | Voronoi 村庄选址 |
+| `getAnimalClusterCenter / Strength` | 动物群落中心 |
+| `beginFrame(seed)` | 帧缓存生命周期（含 100k 上限防内存膨胀） |
 
-**地貌判定逻辑**:
+**树木形态（生物群系专属）**:
 
-```
-大陆度 cont < -0.15  →  海洋 (OCEAN)
-大陆度 cont <  0.0   →  沙滩 (BEACH)
-大陆度 cont >  0.55  →  山地 (MOUNTAIN)
-温度高 + 湿度低      →  沙漠 (DESERT)
-湿度 > 0.1           →  森林 (FOREST)
-其他                 →  平原 (PLAINS)
-```
-
-**帧缓存**: 每帧内相同坐标的噪声计算只执行一次，通过 `beginFrame()` 管理生命周期。
-
----
+| kind | 生物群系 | 外观 |
+|---|---|---|
+| `broadleaf` | 平原/森林/河岸 | 圆冠阔叶树 |
+| `conifer` | 冻原/山地 | 三角层叠塔冠针叶树（常绿+雪凇高光） |
+| `acacia` | 稀树草原 | 高瘦弯干 + 平顶伞冠金合欢 |
+| `palm` | 沙滩、沙漠绿洲河岸 | 弯曲树干 + 羽叶 + 椰子 |
+| `swamp` | 沼泽 | 板根 + 低垂树冠 + 气生根垂丝 |
 
 ### 模块 4: ChunkManager (`js/chunk-manager.js`)
 
-**依赖**: `biome-gen.js` (getTileColor, canHaveTree, getTreeVariant)
+**依赖**: `biome-gen.js`, `prng.js`
 
-**职责**: 按 16x16 瓦片/Chunk 批量生成地形+树木到 OffscreenCanvas，LRU 缓存。
+16×16 瓦片/Chunk（`CHUNK_SIZE=16`, `BASE_TILE_SIZE=40`），离屏 Canvas 缓存
+（LRU，上限 1024），Worker 异步计算噪声 + 主线程限量绘制（`flushBuildQueue`）。
 
-| 导出 | 说明 |
-|---|---|
-| `CHUNK_SIZE` | 16，每 Chunk 含 16x16 瓦片 |
-| `BASE_TILE_SIZE` | 32，基础瓦片像素大小 |
-| `CHUNK_CANVAS_SIZE` | 512，Chunk Canvas 像素大小 |
-| `generateChunk(seed, cx, cy)` | 生成 Chunk 离屏 Canvas（纯函数） |
-| `clearCache()` | 清空缓存（种子变更时调用） |
-
-**缓存策略**: 最多缓存 256 个 Chunk，超出时 LRU 淘汰最旧条目。
-
----
+- `generateChunk` / `doGenerateChunk`: 同步兜底生成
+- `requestChunkAsync` / `initWorker` / `destroyWorker`: Worker 管线
+- `getChunkDominantColor`: 宏观视图快速采样（9 点采样）
+- 瓦片绘制: 海洋（深度+波浪）/河流（三级宽度+波纹）/河岸（上游地貌色+斑驳）/拼图块
+- 地貌纹理: 沙漠沙丘、沼泽水洼、沙滩沙粒、冻原霜斑、山地碎石
+- 树木: 按 `getTreeKind` 分派五种树形绘制器
+- 植物: 8 种植被按生长阶段绘制（岩石/仙人掌/灌木/芦苇/花卉/蘑菇/蕨类/草丛）
 
 ### 模块 5: EntityManager (`js/entity-manager.js`)
 
-**依赖**: `biome-gen.js` (getBiome, BIOMES), `prng.js` (hashCoordinate)
+**依赖**: `biome-gen.js`, `prng.js`
 
-**职责**: 确定实体在各地的分布，以及实体在任意 Tick 的精确状态（位置、动画帧）。
-
-| 导出 | 说明 |
-|---|---|
-| `PERIOD` | 300，实体行为周期 (Ticks) |
-| `ENTITY_TYPES` | 三种实体：兔子(RABBIT)、狐狸(FOX)、鹿(DEER) |
-| `getEntityAt(seed, x, y)` | 获取坐标处的实体信息（含类型、ID、出生点） |
-| `getEntityState(seed, entityId, tick, spawnX, spawnY)` | 获取实体在指定 Tick 的精确状态（纯函数） |
-
-**实体行为模型**:
-- 每个周期 PERIOD=300 Ticks 分为两个阶段：
-  - 吃草阶段 (0-199): 实体原地吃草，咀嚼动画
-  - 移动阶段 (200-299): 实体向相邻格子移动，弹跳动画
-- 每个实体有独立相位偏移 `offset ∈ [0, PERIOD-1]`，避免所有实体同步
-- 实体通过 `getCycleBasePos` 累积跨周期位移，从出生点漫游
-
-**实体分布**:
-- 世界划分为 4x4 区块，每区块 ~25% 概率有一个实体
-- 实体不出现在海洋中
-
----
+6 种实体：兔子/狐狸/鹿/野猪/鸟/鱼。生物群系专属物种表 + 宏观噪声密度场
+（32×32 格区块双线性插值）。行为周期 `PERIOD=300`：吃草/捕猎/栖息阶段 (0-199)
++ 移动阶段 (200-299)，跨周期随机游走累积位移，`cycleBasePosCache` + 时间片预热
+（大 tick 跳跃防卡死）。
 
 ### 模块 6: DeltaStore (`js/delta-store.js`)
 
-**依赖**: 无
-
-**职责**: 存储玩家对世界的修改（砍树等），确保时间轴倒带时正确回放。
-
-| 导出函数 | 说明 |
-|---|---|
-| `setDelta(x, y, tick, newType)` | 记录修改 |
-| `getDelta(x, y, currentTick)` | 获取修改（仅返回 tick <= currentTick 的） |
-| `getAllDeltas()` | 获取所有修改记录 |
-| `clear()` | 清空所有修改 |
-
-**设计要点**: 时间轴倒带时，`getDelta` 只返回当前 Tick 之前发生的修改，保证回放正确。
-
----
+玩家扰动字典：`setDelta(x, y, tick, newType)` / `getDelta`（仅返回 ≤ 当前 tick 的
+修改，保证倒带正确回放）/ `getAllDeltas` / `clear`。
 
 ### 模块 7: TimeManager (`js/time-manager.js`)
 
-**依赖**: 无
-
-**职责**: 管理全局时间轴，支持播放/暂停/倒播/快进。
-
-| 导出函数 | 说明 |
-|---|---|
-| `getTick()` / `setTick(t)` | 获取/设置当前 Tick |
-| `isPlaying()` / `play()` / `pause()` / `toggle()` | 播放控制 |
-| `getDirection()` / `setDirection(d)` | 方向控制 (1=正播, -1=倒播) |
-| `getSpeed()` / `setSpeed(s)` | 速度控制 (1x, 2x, 5x) |
-| `update()` | 每帧更新，返回当前 Tick |
-| `getMaxTick()` | 获取最大 Tick (10000) |
-
-**边界行为**: 到达 0 或 maxTick 时自动暂停。
-
----
+无限时间轴：`TICKS_PER_DAY=1200`，年/月/日/四季/昼夜五阶段/亮度曲线/四种天气。
+天气按 (seed, 8×8 区块, 日序) 确定性生成，冬季雪、夏季雷雨等季节分布不同。
 
 ### 模块 8: Renderer (`js/renderer.js`)
 
-**依赖**: `chunk-manager.js`, `entity-manager.js`, `delta-store.js`, `biome-gen.js`
+三档 LOD：宏观（zoom<0.38 纯色块）/ 过渡带（交叉淡入）/ 微观（Chunk+实体）。
+渲染顺序：Chunk 层 → Delta 层（树桩）→ 实体层 → 昼夜叠加 → 天气粒子 →
+生态可视化叠加（可选）。实体缩放阈值 `zoom>=0.6` 显示。
 
-**职责**: 三遍渲染管线，处理相机变换和视口裁剪。
+### 模块 9: Ecology (`js/ecology.js`)
 
-| 导出函数 | 说明 |
-|---|---|
-| `init(canvasEl)` | 初始化，绑定 Canvas |
-| `resizeCanvas()` | 处理窗口大小变化（DPR 适配） |
-| `render(seed, tick)` | 主渲染循环 |
-| `getCamera()` / `setCamera(x, y, z)` | 相机状态 |
-| `worldToScreen(wx, wy)` / `screenToWorld(sx, sy)` | 坐标变换 |
+8×8 格生态自动机：湿度扩散（水往低处流）、雷击野火（顺风蔓延）、植被生长/
+蔓延（草地→森林演替）、兔-狼 Lotka-Volterra 种群动力学。检查点缓存
+（每 100 生态 tick）+ 网格并行模拟，支持大 tick 跳跃。
 
-**渲染管线（三遍）**:
+### 模块 10: Audio (`js/audio.js`)
 
-1. **Chunk 层**: 遍历可见 Chunk，将离屏 Canvas 绘制到主 Canvas
-2. **Delta 层**: 叠加玩家修改（树桩覆盖）
-3. **实体层**: 收集可见实体，绘制动画状态
+**四层音频系统**（详见 `README.md`）：
 
-**网格线**: 仅在 `tileSize > 12` 时绘制（缩放足够大时），优化性能。
+1. 天气层（合成）: 雨/风/雷
+2. 环境音层（CC0 文件）: 生物群系 + 昼夜驱动，交叉淡入
+3. BGM 层（CC0 文件）: 生物群系 + 暴风雨覆盖，文件缺失回退合成铺底
+4. 音效层（CC0 文件）: 砍树 `chop`、按钮 `click`
 
----
+关键导出: `initAudio / updateAudio(weatherId) / updateAmbience(biomeId, isNight,
+weatherId) / playSfx(name) / setVolume / pauseAudio / resumeAudio / destroyAudio`。
+文件轨用 `HTMLAudioElement + MediaElementSource`（`file://` 兼容）。
 
-### 模块 9: App (`js/app.js`)
+### 模块 11: Worker (`js/worker.js`)
 
-**依赖**: 所有模块
+Web Worker：批量计算 Chunk 的 256 个瓦片的 biome/颜色/树标记 + 主导地貌，
+回传主线程限量绘制。主线程兜底同步生成。
 
-**职责**: 初始化游戏、绑定 UI 事件、管理游戏循环。
+### 模块 12: App (`js/app.js`)
 
-**UI 交互**:
-
-| 控件 | 功能 |
-|---|---|
-| Seed 输入框 + 重新生成按钮 | 更换种子，重置世界 |
-| 播放/暂停按钮 | 控制时间轴运行 |
-| 倒播按钮 | 切换正播/倒播方向 |
-| 时间轴滑块 | 手动拖动到任意 Tick |
-| 速度按钮 (1x/2x/5x) | 调整播放速度 |
-| Canvas 拖拽 | 平移视口 |
-| 滚轮 | 缩放 (0.2x ~ 5x) |
-| 点击网格 | 砍树（记录到 DeltaStore） |
-
-**游戏循环**: 60 FPS 主循环 + 备用 setInterval（防止后台标签页暂停 rAF）。
-
----
-
-### 入口: main.js (`js/main.js`)
-
-```js
-import { init } from './app.js';
-window.addEventListener('DOMContentLoaded', () => init());
-```
+UI 绑定 + 游戏循环（rAF 60fps + setInterval 备用）+ HUD 更新 + Worker 预加载 +
+实体预热调度 + 音频分层驱动（`updateAudioLayers`，镜头中心生物群系驱动）。
 
 ---
 
 ## 核心设计原则
 
-### 1. 绝对确定性
-- 世界的一切状态由 `F(Seed, X, Y, Tick)` 纯函数决定
-- 严禁使用 `Math.random()`、`Date.now()` 等非确定性 API
-- 相同种子 + 相同坐标 + 相同 Tick → 永远返回完全相同的结果
-
-### 2. 零数组存储
-- 无限大网格世界无需维护大数组
-- 未被玩家扰动的网格和实体状态通过坐标哈希即时计算
-- 只有 DeltaStore 存储玩家修改记录
-
-### 3. 可倒带与快进
-- 时间轴支持暂停、拖动、正放、倒放、快进
-- 世界状态 100% 精准复原
-- 基于纯函数计算，无需存储历史快照
+1. **绝对确定性** — `F(Seed, X, Y, Tick)`；唯一例外是音频表现层（`js/audio.js`）
+2. **零数组存储** — 无限世界即时计算，仅 DeltaStore 存储玩家修改
+3. **可倒带与快进** — 时间轴全向可溯，100% 精准复原
 
 ---
 
 ## 扩展指南
 
 ### 添加新地貌
-1. 在 `biome-gen.js` 的 `BIOMES` 中添加新类型
-2. 在 `COLOR_VARIANTS` 中添加对应色板
-3. 在 `getBiome()` 中添加判定逻辑
+1. `biome-gen.js` 的 `BIOMES` 添加类型（id/color/label/treeProb）
+2. `COLOR_VARIANTS` + `SEASONAL_COLOR_VARIANTS` 添加色板
+3. `getBiome()` 添加判定逻辑（注意河流判定优先级）
+4. `BIOME_PLANT_TYPES` 添加植被、`getTreeKind` 添加树形、`ecology.js`
+   `getInitialEcology/getElevation` 添加生态初始值与海拔
+5. `chunk-manager.js` 的 `DOMINANT_COLORS` 添加宏观色
+6. `audio.js` 的 `BGM_TRACKS` / `AMBIENCE_TRACKS` 添加音轨映射（可选）
 
 ### 添加新实体类型
-1. 在 `entity-manager.js` 的 `ENTITY_TYPES` 中添加新类型
-2. 修改 `getEntityAt()` 中的类型选择逻辑（`% 3` 改为 `% N`）
-3. 在 `renderer.js` 的 `drawEntity()` 中添加新实体的绘制逻辑
+1. `entity-manager.js` 的 `ENTITY_TYPES` 添加类型
+2. `BIOME_ENTITY_TYPES` / `BIOME_ENTITY_DENSITY` 配置分布
+3. `renderer.js` 的 `drawEntity()` 添加绘制分支
 
 ### 添加新交互
-1. 在 `app.js` 的 `handleClick()` 中添加交互逻辑
+1. `app.js` 的 `handleClick()` 添加交互逻辑
 2. 通过 `DeltaStore.setDelta()` 记录修改
-3. 在 `renderer.js` 的第二遍渲染中处理新 Delta 类型的绘制
+3. `renderer.js` 第二遍渲染处理新 Delta 类型
+4. 需要音效时在 `audio.js` 的 `SFX_FILES` 注册并在交互处 `playSfx()`
+
+### 添加新音频
+1. 将 CC0 音频放入 `assets/audio/{bgm,ambience,sfx}/`
+2. 在 `audio.js` 对应映射表中注册
+3. 在 `assets/audio/CREDITS.md` 记录来源与许可
 
 ### 性能优化
-- ChunkManager 的 `MAX_CACHE_SIZE` 可根据内存调整
-- 实体搜索范围 `4x4 区块` 可调整密度
-- 渲染可在 `ts < 2` 时跳过（当前已实现）
+- ChunkManager `MAX_CACHE_SIZE` / `MAX_BUILDS_PER_FRAME` 可调
+- BiomeGen `MAX_FRAME_CACHE`（10 万）防帧缓存无限增长
+- EntityManager `MAX_CYCLE_CACHE`（2 万）与预热预算 `ENTITY_WARMUP_BUDGET`
+- 渲染在 `ts < 2` 时跳过微观管线

@@ -199,3 +199,43 @@ canvas:active { cursor: grabbing; }
   pointer-events: auto;
 }
 #entityInfoClose:hover { color: #e94560; }
+
+/* =============================================================================
+ * 植物信息弹出面板
+ * ============================================================================= */
+#plantInfo {
+  position: absolute;
+  z-index: 25;
+  background: rgba(22,33,62,0.95);
+  border: 1px solid rgba(120,200,120,0.6);
+  border-radius: 8px;
+  padding: 12px 14px;
+  min-width: 180px;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.5);
+  backdrop-filter: blur(6px);
+}
+#plantInfoTitle {
+  font-size: 14px;
+  font-weight: bold;
+  color: #a0e080;
+  margin-bottom: 6px;
+  padding-right: 20px;
+}
+#plantInfoBody {
+  font-size: 12px;
+  line-height: 1.8;
+  color: #c0c0e0;
+}
+#plantInfoBody .label { color: #8090b0; }
+#plantInfoBody .value { color: #e0e0f0; font-weight: bold; }
+#plantInfoClose {
+  position: absolute;
+  top: 6px;
+  right: 10px;
+  cursor: pointer;
+  color: #8090b0;
+  font-size: 14px;
+  line-height: 1;
+  pointer-events: auto;
+}
+#plantInfoClose:hover { color: #e94560; }

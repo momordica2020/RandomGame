@@ -1,0 +1,11 @@
+# 临时下载/解压目录
+tools/tmp/
+
+# 系统文件
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# 编辑器
+.vscode/
+.idea/

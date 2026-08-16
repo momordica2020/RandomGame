@@ -4,7 +4,7 @@
 // 职责: 根据缩放级别自动切换渲染策略，渲染昼夜叠加层和天气粒子
 // =============================================================================
 
-import { generateChunk, getChunkCanvas, getChunkDominantColor, CHUNK_SIZE, BASE_TILE_SIZE, CHUNK_CANVAS_SIZE } from './chunk-manager.js';
+import { getChunkCanvas, getChunkDominantColor, requestChunkAsync, CHUNK_SIZE, BASE_TILE_SIZE, CHUNK_CANVAS_SIZE, isChunkInflight, queueSyncChunkBuild, flushBuildQueue } from './chunk-manager.js';
 import { getEntityAt, getEntityState } from './entity-manager.js';
 import { getDelta, getAllDeltas } from './delta-store.js';
 import { beginFrame } from './biome-gen.js';
@@ -37,9 +37,24 @@ let showEcologyOverlay = false;  // 生态可视化，默认关闭
 let showWeatherEffects = true;   // 天气效果，默认开启
 
 // ---- 渐进式 Chunk 加载 ----
-// 记录哪些 Chunk 已被请求异步生成（避免重复请求）
-const pendingChunks = new Set();
-const MAX_CHUNK_GEN_PER_FRAME = 3; // 每帧最多同步生成 N 个 Chunk
+// 每帧最多请求生成的 Chunk 数。生成走 Worker（不阻塞主线程），
+// 过渡带也保持较高的每帧请求量，滚轮缩放时画面能快速铺满。
+const MAX_CHUNK_GEN_PER_FRAME = 12;
+
+/**
+ * 请求异步生成 Chunk：优先走 Worker，Worker 不可用时回退到同步生成（同样入队限量绘制）
+ */
+function requestChunkBuild(seed, cx, cy, season) {
+  requestChunkAsync(seed, cx, cy, season).then(() => {
+    // Worker 完成后若仍无完整缓存（Worker 不可用等），排队同步生成兜底。
+    // queueSyncChunkBuild 内部会检查 inflight，避免与已入队的 Worker 数据重复。
+    if (!getChunkCanvas(seed, cx, cy, season)) {
+      queueSyncChunkBuild(seed, cx, cy, season);
+    }
+  }).catch(() => {
+    queueSyncChunkBuild(seed, cx, cy, season);
+  });
+}
 
 export function init(canvasEl) {
   canvas = canvasEl;
@@ -147,6 +162,9 @@ export function render(seed, tick) {
   // 每帧平滑插值相机
   updateCameraSmoothing();
 
+  // 限量绘制排队中的 Chunk（Worker 结果/同步生成兜底），保证单帧主线程负载有界
+  flushBuildQueue(2);
+
   const lod = getCurrentLOD();
   const cal = getCalendar(tick);
   const season = cal.season ? cal.season.id : null;
@@ -224,21 +242,15 @@ function renderMicro(seed, tick, season, blendMode) {
         // 有完整缓存：直接绘制（扩展1px消除接缝）
         ctx.drawImage(chunkCanvas, sx, sy, ss, ss);
       } else {
-        // 无缓存：先用主导色快速填充
+        // 无缓存：先用主导色快速填充，同时异步生成完整 Chunk
         const color = getChunkDominantColor(seed, cx, cy, season);
         ctx.fillStyle = color;
         ctx.fillRect(sx, sy, ss, ss);
 
-        // 异步生成完整 Chunk（过渡带中限制更严格，避免堆积）
-        const maxGen = blendMode ? 1 : MAX_CHUNK_GEN_PER_FRAME;
-        const key = `${seed}|${cx}|${cy}|${season}`;
-        if (!pendingChunks.has(key) && genCount < maxGen) {
-          pendingChunks.add(key);
+        // 已排队待绘制的 Chunk 不重复请求（避免重复生成）
+        if (genCount < MAX_CHUNK_GEN_PER_FRAME && !isChunkInflight(seed, cx, cy, season)) {
           genCount++;
-          setTimeout(() => {
-            generateChunk(seed, cx, cy, season);
-            pendingChunks.delete(key);
-          }, 0);
+          requestChunkBuild(seed, cx, cy, season);
         }
       }
     }
@@ -363,15 +375,17 @@ function renderDayNightOverlay(cal) {
 
 // =============================================================================
 // 天气粒子渲染
+// 使用独立帧计数器 weatherFrame 而非 game tick 驱动粒子动画，
+// 避免 tick 取模周期边界导致粒子瞬间跳回（反向飘 / 瞬间消失）。
 // =============================================================================
 let weatherParticles = [];
-let lastWeatherTick = -1;
+let weatherFrame = 0;
 let lastWeatherId = '';
 
 function renderWeatherParticles(seed, tick, weather, cal) {
   if (weather.id === 'sunny') {
     weatherParticles = [];
-    lastWeatherTick = -1;
+    weatherFrame = 0;
     lastWeatherId = '';
     return;
   }
@@ -379,14 +393,15 @@ function renderWeatherParticles(seed, tick, weather, cal) {
   const { w, h } = getCanvasSize();
   const weatherSeed = getWeatherSeed(seed, Math.floor(cameraX), Math.floor(cameraY), tick);
 
-  // 仅当天气类型真正变化时才重新生成粒子（不再按 tick 周期重置）
+  // 天气类型变化时重新生成粒子，帧计数器从 0 开始
   if (weather.id !== lastWeatherId) {
     lastWeatherId = weather.id;
     weatherParticles = generateParticles(weather.id, weatherSeed, w, h);
+    weatherFrame = 0;
   }
 
-  // 绘制粒子（使用连续 tick 避免跳跃）
-  drawParticles(weather.id, tick, w, h);
+  weatherFrame++;
+  drawParticles(weather.id, weatherFrame, w, h);
 }
 
 function generateParticles(weatherId, seed, w, h) {
@@ -453,37 +468,31 @@ function generateParticles(weatherId, seed, w, h) {
   return particles;
 }
 
-function drawParticles(weatherId, tick, w, h) {
-  // 动态风力：随时间变化的风向和强度
-  const windTime = tick * 0.015;
+function drawParticles(weatherId, frame, w, h) {
+  // 动态风力：随时间变化的风向和强度（用帧数模拟连续时间）
+  const windTime = frame * 0.25;
   const baseWind = Math.sin(windTime * 0.7) * 0.6 + Math.cos(windTime * 0.31) * 0.3;
-  const gustWind = Math.sin(windTime * 0.13) * 1.2; // 阵风
+  const gustWind = Math.sin(windTime * 0.13) * 1.2;
   const windStrength = baseWind + (gustWind > 0.8 ? gustWind : 0);
 
-  // 雨幕整体速度波动（模拟雨势变化）
+  // 雨幕整体速度波动
   const rainIntensity = 0.8 + Math.sin(windTime * 0.23) * 0.2 + Math.abs(gustWind) * 0.15;
 
-  // 使用周期性 tick 避免大数浮点精度问题导致取模异常
-  // 倒播时 tick 为负，取模后仍为正，保证雨滴始终向下落
-  const CYCLE = 10000;
-  const cycleTick = ((tick % CYCLE) + CYCLE) % CYCLE;
-  const cycleHeight = h + 60;
+  // 包裹高度：粒子从顶部重新进入
+  const wrapH = h + 80;
 
-  // 雨滴每帧下落距离 = fallSpeed，但需要乘以一个合理的倍率使雨滴可见地移动
-  // 使用 cycleTick 的小周期内连续递增，保证始终向下
   for (const p of weatherParticles) {
-    // 下落速度：始终为正，确保雨滴只向下落
-    const fallSpeed = Math.max(0.3, p.speed * rainIntensity * 0.35);
-    // 每帧下落 fallSpeed 像素，cycleTick 连续递增保证始终向下
-    const rawY = (p.y + fallSpeed * cycleTick + p.phaseOffset * 120) % cycleHeight;
-    const y = rawY - 30;
+    // 每帧下落距离：粒子速度 * 帧率因子（约 0.35 使下落速度适中）
+    const fallSpeed = Math.max(0.8, p.speed * rainIntensity * 0.35);
+    // 连续帧驱动的 y 坐标：从初始位置开始，每帧递增 fallSpeed，到 wrapH 后自动包裹回 0
+    const rawY = (p.y + fallSpeed * frame + p.phaseOffset * 120) % wrapH;
+    const y = rawY - 40;
 
     if (weatherId === 'snow') {
-      // 雪花：柔和飘动，多层正弦叠加
-      const sway1 = Math.sin(tick * 0.025 + p.phaseOffset * 6.28) * 18;
-      const sway2 = Math.cos(tick * 0.017 + p.phaseOffset * 4.5) * 8;
-      // 风力使用周期性 tick 避免大 tick 时漂移累积
-      const windOffset = windStrength * cycleTick * 0.015;
+      // 雪花：柔和飘动，多层正弦叠加，用帧数驱动
+      const sway1 = Math.sin(frame * 0.04 + p.phaseOffset * 6.28) * 18;
+      const sway2 = Math.cos(frame * 0.027 + p.phaseOffset * 4.5) * 8;
+      const windOffset = windStrength * frame * 0.02;
       const x = (p.x + sway1 + sway2 + windOffset + w) % w;
 
       ctx.fillStyle = `rgba(255,255,255,${p.opacity})`;
@@ -491,7 +500,6 @@ function drawParticles(weatherId, tick, w, h) {
       ctx.arc(x, y, p.size, 0, Math.PI * 2);
       ctx.fill();
 
-      // 大雪花加微光晕
       if (p.size > 2.5) {
         ctx.fillStyle = `rgba(255,255,255,${p.opacity * 0.3})`;
         ctx.beginPath();
@@ -500,10 +508,9 @@ function drawParticles(weatherId, tick, w, h) {
       }
     } else {
       // 雨滴：轻微水平摆动 + 风向偏移
-      const sway = Math.sin(tick * p.swayFreq + p.phaseOffset * 6.28) * p.swayAmp;
+      const sway = Math.sin(frame * p.swayFreq + p.phaseOffset * 6.28) * p.swayAmp;
       const x = (p.x + sway + windStrength * 0.8 + w) % w;
 
-      // 雨滴颜色：根据长度和速度变化
       const r = 140 + Math.floor(p.length * 1.5);
       const g = 180 + Math.floor(p.length * 0.8);
       const b = 230 + Math.floor(p.speed * 2);
@@ -512,16 +519,14 @@ function drawParticles(weatherId, tick, w, h) {
       ctx.lineWidth = p.size;
       ctx.beginPath();
 
-      // 雨滴倾斜角度受风力影响，但始终向下
       const windAngle = windStrength * 0.3 + sway * 0.05;
       const endX = x + windAngle;
-      const endY = y + Math.max(5, p.length); // 确保雨滴始终向下
+      const endY = y + Math.max(5, p.length);
 
       ctx.moveTo(x, y);
       ctx.lineTo(endX, endY);
       ctx.stroke();
 
-      // 暴风雨：雨滴尾端加模糊光晕
       if (weatherId === 'storm' && p.length > 25) {
         ctx.strokeStyle = `rgba(${r},${g},${b},${p.opacity * 0.2})`;
         ctx.lineWidth = p.size * 2;
@@ -535,17 +540,15 @@ function drawParticles(weatherId, tick, w, h) {
 
   // 暴风雨额外效果：屏幕边缘暗角 + 动态闪电闪烁
   if (weatherId === 'storm') {
-    // 暗角
     const vignette = ctx.createRadialGradient(w / 2, h / 2, w * 0.4, w / 2, h / 2, w * 0.75);
     vignette.addColorStop(0, 'rgba(0,0,0,0)');
     vignette.addColorStop(1, 'rgba(10,10,30,0.35)');
     ctx.fillStyle = vignette;
     ctx.fillRect(0, 0, w, h);
 
-    // 闪电闪烁（基于确定性种子）
-    const lightningSeed = (getWeatherSeed(0, 0, 0, tick) * 7919 + tick) % 10000;
-    if (lightningSeed % 100 < 3) {
-      const flashAlpha = 0.08 + (lightningSeed % 30) / 100 * 0.15;
+    // 闪电闪烁（帧驱动）
+    if ((frame * 7919 + 3547) % 300 < 5) {
+      const flashAlpha = 0.08 + ((frame * 6271) % 30) / 100 * 0.15;
       ctx.fillStyle = `rgba(200,210,255,${flashAlpha})`;
       ctx.fillRect(0, 0, w, h);
     }

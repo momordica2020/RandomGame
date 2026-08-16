@@ -27,10 +27,12 @@ const RIVER_TRUNK_SCALE  = 0.00006;  // 主干：波长 ~17000，极长蜿蜒
 const RIVER_BRANCH1_SCALE = 0.00025; // 一级支流：波长 ~4000
 const RIVER_BRANCH2_SCALE = 0.0010;  // 二级支流：波长 ~1000
 // 河流宽度阈值（值越小越接近河流中心）
-export const RIVER_WIDE_THRESH  = 0.012;  // 主干宽河段
-export const RIVER_MED_THRESH   = 0.030;  // 支流中河段
-export const RIVER_THRESH       = 0.055;  // 细支流/末梢
-const RIVER_BANK_THRESH         = 0.12;   // 河岸过渡带
+// 实测 getRiverValue 分布约 3.5%/0.01 档：阈值决定河流总占比，
+// 目标为细窄的树枝状水网（河道 ~6-8% + 河岸 ~8-10%），而非覆盖大半个地图
+export const RIVER_WIDE_THRESH  = 0.004;  // 主干宽河段（三线交汇处）
+export const RIVER_MED_THRESH   = 0.012;  // 支流中河段
+export const RIVER_THRESH       = 0.022;  // 细支流/末梢
+const RIVER_BANK_THRESH         = 0.050;  // 河岸过渡带
 
 // =============================================================================
 // 树木与装饰物参数
@@ -41,9 +43,13 @@ const POISSON_MIN_DIST = 3;   // 树之间最小间距（瓦片）
 // =============================================================================
 // 地貌定义
 // =============================================================================
+// 山地海拔阈值（大陆度）：实测 cont 分布仅 ~1.6% 超过 0.58（山地几乎不出现），
+// 0.42 时山地约覆盖地图 8~10%，形成成片山脉
+const MOUNTAIN_CONT_THRESH = 0.42;
+
 export const BIOMES = {
   OCEAN:    { id: 'ocean',    color: '#1a4a8e', label: '海洋',    treeProb: 0 },
-  BEACH:    { id: 'beach',    color: '#d4c090', label: '沙滩',    treeProb: 0 },
+  BEACH:    { id: 'beach',    color: '#d4c090', label: '沙滩',    treeProb: 0.04 },
   DESERT:   { id: 'desert',   color: '#e8d090', label: '沙漠',    treeProb: 0 },
   SAVANNA:  { id: 'savanna',  color: '#b4a848', label: '稀树草原', treeProb: 0.03 },
   PLAINS:   { id: 'plains',   color: '#6aaa40', label: '平原',    treeProb: 0.08 },
@@ -123,11 +129,20 @@ const SEASONAL_TREE_CROWNS = {
   winter: ['#6a5a4a', '#7a6a5a', '#5a4a3a', '#8a7a6a'],
 };
 
+// 山地雪线以上（雪峰）的瓦片色板
+const SNOW_PEAK_COLORS = ['#d8dce0', '#d0d4d8', '#e0e4e8', '#ccd0d4'];
+// 雪线海拔阈值（大陆度）：山地内部上方 ~1/3 覆雪
+const SNOW_LINE = 0.55;
+// 雪线抖动幅度（瓦片）：让雪线边缘参差自然
+const SNOW_LINE_JITTER = 0.06;
+
 // =============================================================================
 // 帧缓存
 // =============================================================================
 let frameCache = new Map();
 let currentFrameSeed = null;
+// 帧缓存上限：长时间漫游会访问海量瓦片，超过上限整体清空防止内存无限增长
+const MAX_FRAME_CACHE = 100000;
 
 function cacheKey(x, y) { return `${x},${y}`; }
 
@@ -135,6 +150,8 @@ export function beginFrame(seed) {
   if (currentFrameSeed !== seed) {
     frameCache.clear();
     currentFrameSeed = seed;
+  } else if (frameCache.size > MAX_FRAME_CACHE) {
+    frameCache.clear();
   }
 }
 
@@ -218,7 +235,9 @@ export function getContinentalness(seed, x, y) {
 }
 
 export function getTemperature(seed, x, y) {
-  const latGradient = -y * 0.0008;
+  // 纬度梯度：北冷南热。0.0001/瓦片 = ±10000 瓦片覆盖全温度范围，
+  // 配合噪声 ±0.8 形成渐变的温度带（旧的 0.0008 会让温度在 ±1250 瓦片外饱和钳位）
+  const latGradient = -y * 0.0001;
   const w = domainWarp(seed + 11111, x, y, WARP_SCALE * 1.5, WARP_STR * 0.5);
   const noise = fbm(seed + 11111, w.x * TEMP_SCALE, w.y * TEMP_SCALE, NOISE_OCTAVES, 2.0, 0.5);
   return latGradient + noise;
@@ -299,7 +318,7 @@ export function getRiverbankParentBiome(seed, x, y) {
   if (cont < -0.12) return 'ocean';
   if (cont < 0.04) return 'beach';
 
-  if (cont > 0.58) return 'mountain';
+  if (cont > MOUNTAIN_CONT_THRESH) return 'mountain';
   if (temp < -0.35) return 'tundra';
   if (temp > 0.15 && moist < -0.18) return 'desert';
   if (temp > 0.0 && moist >= -0.18 && moist < -0.05) return 'savanna';
@@ -441,7 +460,7 @@ export function getBiome(seed, x, y) {
   } else if (cont < 0.04) {
     result = BIOMES.BEACH;
   } else {
-    if (cont > 0.58) {
+    if (cont > MOUNTAIN_CONT_THRESH) {
       result = BIOMES.MOUNTAIN;
     } else if (temp < -0.35) {
       result = BIOMES.TUNDRA;
@@ -482,6 +501,34 @@ export function getTreeVariant(seed, x, y) {
   return hashCoordinate(seed, x, y, 888) % 4;
 }
 
+/**
+ * 树木形态（生物群系专属）:
+ *   conifer    针叶树（冻原/山地——耐寒常绿）
+ *   acacia     金合欢（稀树草原——高瘦树干 + 平顶伞冠）
+ *   palm       棕榈（沙滩 + 沙漠绿洲河岸）
+ *   swamp      沼泽树（垂枝、树冠低垂）
+ *   broadleaf  阔叶树（平原/森林——圆冠）
+ */
+export function getTreeKind(seed, x, y) {
+  const biome = getBiome(seed, x, y);
+  switch (biome.id) {
+    case 'tundra':
+    case 'mountain':
+      return 'conifer';
+    case 'savanna':
+      return 'acacia';
+    case 'beach':
+      return 'palm';
+    case 'swamp':
+      return 'swamp';
+    case 'riverbank':
+      // 沙漠中的河流两岸 = 绿洲，长棕榈
+      return getRiverbankParentBiome(seed, x, y) === 'desert' ? 'palm' : 'broadleaf';
+    default:
+      return 'broadleaf';
+  }
+}
+
 // 树木生长阶段：0=幼苗, 1=幼树, 2=成熟, 3=老树
 export function getTreeGrowthStage(seed, x, y) {
   const h = hashCoordinate(seed, x, y, 889);
@@ -503,8 +550,12 @@ export function getTreeGrowthStage(seed, x, y) {
 // =============================================================================
 export function getTileColor(seed, x, y) {
   const biome = getBiome(seed, x, y);
-  // 河流和河岸保持原色，不与邻居混合（避免颜色污染水域）
+  // 河流和海洋保持原色，不与邻居混合（避免颜色污染水域）
   if (biome.id === 'river' || biome.id === 'ocean') return biome.color;
+  // 雪峰：高海拔山地常年积雪
+  if (isSnowPeak(seed, x, y)) {
+    return SNOW_PEAK_COLORS[hashCoordinate(seed, x, y, 999) % SNOW_PEAK_COLORS.length];
+  }
   const variants = COLOR_VARIANTS[biome.id];
   const baseColor = variants
     ? variants[hashCoordinate(seed, x, y, 999) % variants.length]
@@ -517,6 +568,10 @@ export function getSeasonalTileColor(seed, x, y, season) {
   const biomeId = biome.id;
   // 河流和海洋保持原色
   if (biomeId === 'river' || biomeId === 'ocean') return biome.color;
+  // 雪峰：常年积雪（四季不变）
+  if (isSnowPeak(seed, x, y)) {
+    return SNOW_PEAK_COLORS[hashCoordinate(seed, x, y, 999) % SNOW_PEAK_COLORS.length];
+  }
 
   const seasonVariants = SEASONAL_COLOR_VARIANTS[season];
   let baseColor;
@@ -530,6 +585,17 @@ export function getSeasonalTileColor(seed, x, y, season) {
       : biome.color;
   }
   return getBiomeBlendColor(seed, x, y, baseColor, season);
+}
+
+/**
+ * 雪峰判定：山地 + 海拔（大陆度）高于雪线。
+ * 雪线边缘叠加逐瓦片抖动，形成参差自然的积雪边界。
+ */
+export function isSnowPeak(seed, x, y) {
+  if (getBiome(seed, x, y) !== BIOMES.MOUNTAIN) return false;
+  const cont = getContinentalness(seed, x, y);
+  const jitter = ((hashCoordinate(seed, x, y, 9100) % 100) / 100 - 0.5) * SNOW_LINE_JITTER;
+  return cont > SNOW_LINE + jitter;
 }
 
 export function getSeasonalTreeCrown(season, variant) {
@@ -616,156 +682,167 @@ export function getVillageInfluence(seed, x, y) {
 }
 
 // =============================================================================
-// 装饰物判定
+// 植物簇系统（单种植物占据连续区块，形成丰饶植被带）
+// 相邻瓦片共享同一簇类型 → 同一片区域长出同种植物，宏观上成片分布
 // =============================================================================
 
-export function canHaveRock(seed, x, y) {
-  const biome = getBiome(seed, x, y);
-  const rockBiomes = { desert: 0.06, mountain: 0.12, tundra: 0.05, beach: 0.03, savanna: 0.02 };
-  const prob = rockBiomes[biome.id];
-  if (!prob) return false;
+// 植物簇边长（瓦片）。同一簇内植物种类与形态统一，边缘自然稀疏
+// 9 = 9×9 瓦片大面积连片，单种植物覆盖 81 格，视觉上更丰饶
+const PLANT_CLUSTER = 9;
+// 瓦片画植物的密度阈值（越低越密，簇内更多瓦片长出植物，显得丰饶）
+const PLANT_DRAW_THRESHOLD = 0.28;
 
-  const ROCK_DIST = 5;
-  const cellX = Math.floor(x / ROCK_DIST);
-  const cellY = Math.floor(y / ROCK_DIST);
-  const localX = ((x % ROCK_DIST) + ROCK_DIST) % ROCK_DIST;
-  const localY = ((y % ROCK_DIST) + ROCK_DIST) % ROCK_DIST;
-  const candX = hashCoordinate(seed, cellX, cellY, 333) % ROCK_DIST;
-  const candY = hashCoordinate(seed, cellX, cellY, 444) % ROCK_DIST;
-  if (localX !== candX || localY !== candY) return false;
+// 各地貌可长出的植物种类（簇类型）
+const BIOME_PLANT_TYPES = {
+  plains:    ['flower', 'bush', 'grass'],
+  savanna:   ['bush', 'cactus', 'grass'],
+  forest:    ['flower', 'mushroom', 'fern', 'bush'],
+  swamp:     ['mushroom', 'fern', 'reed', 'grass'],
+  tundra:    ['bush', 'rock'],
+  desert:    ['cactus', 'rock'],
+  mountain:  ['rock'],
+  beach:     ['rock', 'grass'],
+  riverbank: ['flower', 'fern', 'reed', 'grass'],
+  river:     ['reed'],
+  ocean:     [],
+};
 
-  const h = hashCoordinate(seed, x, y, 555);
-  return (h % 100) < (prob * 100);
+/**
+ * 植物簇类型: null=无植物簇, 或 'bush'/'flower'/'mushroom'/'fern'/'reed'/'cactus'/'rock'/'grass'
+ * 同一簇内所有瓦片返回同一种类型 → 单种植物连片生长
+ */
+export function getPlantClusterType(seed, x, y) {
+  const cx = Math.floor(x / PLANT_CLUSTER);
+  const cy = Math.floor(y / PLANT_CLUSTER);
+  // 用簇中心判断地貌，保证整片植被与地貌一致
+  const centerX = cx * PLANT_CLUSTER + PLANT_CLUSTER / 2;
+  const centerY = cy * PLANT_CLUSTER + PLANT_CLUSTER / 2;
+  const biome = getBiome(seed, Math.floor(centerX), Math.floor(centerY));
+  const allowed = BIOME_PLANT_TYPES[biome.id];
+  if (!allowed || allowed.length === 0) return null;
+
+  const h = hashCoordinate(seed, cx, cy, 3000);
+  // 约 70% 的簇有植物，其余为空地，整体更丰饶
+  if (h % 100 < 30) return null;
+  return allowed[Math.floor(h / 100) % allowed.length];
 }
 
-export function canHaveCactus(seed, x, y) {
-  const biome = getBiome(seed, x, y);
-  const cactusBiomes = { desert: 0.04, savanna: 0.01 };
-  const prob = cactusBiomes[biome.id];
-  if (!prob) return false;
-
-  const CACTUS_DIST = 4;
-  const cellX = Math.floor(x / CACTUS_DIST);
-  const cellY = Math.floor(y / CACTUS_DIST);
-  const localX = ((x % CACTUS_DIST) + CACTUS_DIST) % CACTUS_DIST;
-  const localY = ((y % CACTUS_DIST) + CACTUS_DIST) % CACTUS_DIST;
-  const candX = hashCoordinate(seed, cellX, cellY, 666) % CACTUS_DIST;
-  const candY = hashCoordinate(seed, cellX, cellY, 777) % CACTUS_DIST;
-  if (localX !== candX || localY !== candY) return false;
-
-  const h = hashCoordinate(seed, x, y, 888);
-  return (h % 100) < (prob * 100);
+/**
+ * 植物簇内密度: 中心茂密、边缘稀疏 + 逐格抖动，形成自然的疏密过渡
+ */
+export function getPlantClusterDensity(seed, x, y) {
+  const cx = Math.floor(x / PLANT_CLUSTER);
+  const cy = Math.floor(y / PLANT_CLUSTER);
+  const localX = ((x % PLANT_CLUSTER) + PLANT_CLUSTER) % PLANT_CLUSTER;
+  const localY = ((y % PLANT_CLUSTER) + PLANT_CLUSTER) % PLANT_CLUSTER;
+  const dx = (localX + 0.5 - PLANT_CLUSTER / 2) / (PLANT_CLUSTER / 2);
+  const dy = (localY + 0.5 - PLANT_CLUSTER / 2) / (PLANT_CLUSTER / 2);
+  const dist = Math.min(1, Math.sqrt(dx * dx + dy * dy));
+  const base = 1 - dist * 0.55;
+  const jitter = ((hashCoordinate(seed, x, y, 3001) % 1000) / 1000) * 0.4 - 0.2;
+  return Math.max(0, Math.min(1, base + jitter));
 }
 
+/**
+ * 簇内统一形态编号（同簇植物同色同形，视觉上连成一片）
+ */
+export function getPlantClusterVariant(seed, x, y) {
+  const cx = Math.floor(x / PLANT_CLUSTER);
+  const cy = Math.floor(y / PLANT_CLUSTER);
+  return hashCoordinate(seed, cx, cy, 3002) % 4;
+}
+
+/**
+ * 该瓦片是否画有植物装饰（有树时不画，避免与树木重叠）
+ */
+export function hasPlantDecoration(seed, x, y) {
+  if (canHaveTree(seed, x, y)) return false;
+  return getPlantClusterType(seed, x, y) !== null && getPlantClusterDensity(seed, x, y) >= PLANT_DRAW_THRESHOLD;
+}
+
+// ---- 各植物类型判定（簇类型匹配 + 密度达标） ----
 export function canHaveBush(seed, x, y) {
-  const biome = getBiome(seed, x, y);
-  const bushBiomes = { savanna: 0.08, plains: 0.05, tundra: 0.03, forest: 0.04 };
-  const prob = bushBiomes[biome.id];
-  if (!prob) return false;
-  if (canHaveTree(seed, x, y)) return false;
-
-  const BUSH_DIST = 3;
-  const cellX = Math.floor(x / BUSH_DIST);
-  const cellY = Math.floor(y / BUSH_DIST);
-  const localX = ((x % BUSH_DIST) + BUSH_DIST) % BUSH_DIST;
-  const localY = ((y % BUSH_DIST) + BUSH_DIST) % BUSH_DIST;
-  const candX = hashCoordinate(seed, cellX, cellY, 999) % BUSH_DIST;
-  const candY = hashCoordinate(seed, cellX, cellY, 1111) % BUSH_DIST;
-  if (localX !== candX || localY !== candY) return false;
-
-  const h = hashCoordinate(seed, x, y, 1222);
-  return (h % 100) < (prob * 100);
+  return getPlantClusterType(seed, x, y) === 'bush' && getPlantClusterDensity(seed, x, y) >= PLANT_DRAW_THRESHOLD;
 }
-
-export function canHaveReed(seed, x, y) {
-  const biome = getBiome(seed, x, y);
-  if (biome.id !== 'swamp') return false;
-
-  const REED_DIST = 2;
-  const cellX = Math.floor(x / REED_DIST);
-  const cellY = Math.floor(y / REED_DIST);
-  const localX = ((x % REED_DIST) + REED_DIST) % REED_DIST;
-  const localY = ((y % REED_DIST) + REED_DIST) % REED_DIST;
-  const candX = hashCoordinate(seed, cellX, cellY, 1333) % REED_DIST;
-  const candY = hashCoordinate(seed, cellX, cellY, 1444) % REED_DIST;
-  if (localX !== candX || localY !== candY) return false;
-
-  const h = hashCoordinate(seed, x, y, 1555);
-  return (h % 100) < 40;
-}
-
-// 花卉：平原、稀树草原、河岸（春夏季更密集）
 export function canHaveFlower(seed, x, y) {
-  const biome = getBiome(seed, x, y);
-  const flowerBiomes = { plains: 0.12, savanna: 0.08, forest: 0.04, riverbank: 0.06, beach: 0.02 };
-  const prob = flowerBiomes[biome.id];
-  if (!prob) return false;
-  if (canHaveTree(seed, x, y)) return false;
-
-  const FLOWER_DIST = 2;
-  const cellX = Math.floor(x / FLOWER_DIST);
-  const cellY = Math.floor(y / FLOWER_DIST);
-  const localX = ((x % FLOWER_DIST) + FLOWER_DIST) % FLOWER_DIST;
-  const localY = ((y % FLOWER_DIST) + FLOWER_DIST) % FLOWER_DIST;
-  const candX = hashCoordinate(seed, cellX, cellY, 2000) % FLOWER_DIST;
-  const candY = hashCoordinate(seed, cellX, cellY, 2001) % FLOWER_DIST;
-  if (localX !== candX || localY !== candY) return false;
-
-  const h = hashCoordinate(seed, x, y, 2002);
-  return (h % 100) < (prob * 100);
+  return getPlantClusterType(seed, x, y) === 'flower' && getPlantClusterDensity(seed, x, y) >= PLANT_DRAW_THRESHOLD;
 }
-
-// 蘑菇：森林、沼泽（阴暗潮湿处）
 export function canHaveMushroom(seed, x, y) {
-  const biome = getBiome(seed, x, y);
-  const mushBiomes = { forest: 0.06, swamp: 0.08, riverbank: 0.03 };
-  const prob = mushBiomes[biome.id];
-  if (!prob) return false;
-  if (canHaveTree(seed, x, y)) return false;
-
-  const MUSH_DIST = 3;
-  const cellX = Math.floor(x / MUSH_DIST);
-  const cellY = Math.floor(y / MUSH_DIST);
-  const localX = ((x % MUSH_DIST) + MUSH_DIST) % MUSH_DIST;
-  const localY = ((y % MUSH_DIST) + MUSH_DIST) % MUSH_DIST;
-  const candX = hashCoordinate(seed, cellX, cellY, 2100) % MUSH_DIST;
-  const candY = hashCoordinate(seed, cellX, cellY, 2101) % MUSH_DIST;
-  if (localX !== candX || localY !== candY) return false;
-
-  const h = hashCoordinate(seed, x, y, 2102);
-  return (h % 100) < (prob * 100);
+  return getPlantClusterType(seed, x, y) === 'mushroom' && getPlantClusterDensity(seed, x, y) >= PLANT_DRAW_THRESHOLD;
 }
-
-// 蕨类：森林、沼泽（大型叶植物）
 export function canHaveFern(seed, x, y) {
-  const biome = getBiome(seed, x, y);
-  const fernBiomes = { forest: 0.10, swamp: 0.08, riverbank: 0.04, plains: 0.03 };
-  const prob = fernBiomes[biome.id];
-  if (!prob) return false;
-  if (canHaveTree(seed, x, y)) return false;
-
-  const FERN_DIST = 2;
-  const cellX = Math.floor(x / FERN_DIST);
-  const cellY = Math.floor(y / FERN_DIST);
-  const localX = ((x % FERN_DIST) + FERN_DIST) % FERN_DIST;
-  const localY = ((y % FERN_DIST) + FERN_DIST) % FERN_DIST;
-  const candX = hashCoordinate(seed, cellX, cellY, 2200) % FERN_DIST;
-  const candY = hashCoordinate(seed, cellX, cellY, 2201) % FERN_DIST;
-  if (localX !== candX || localY !== candY) return false;
-
-  const h = hashCoordinate(seed, x, y, 2202);
-  return (h % 100) < (prob * 100);
+  return getPlantClusterType(seed, x, y) === 'fern' && getPlantClusterDensity(seed, x, y) >= PLANT_DRAW_THRESHOLD;
+}
+export function canHaveReed(seed, x, y) {
+  return getPlantClusterType(seed, x, y) === 'reed' && getPlantClusterDensity(seed, x, y) >= PLANT_DRAW_THRESHOLD;
+}
+export function canHaveCactus(seed, x, y) {
+  return getPlantClusterType(seed, x, y) === 'cactus' && getPlantClusterDensity(seed, x, y) >= PLANT_DRAW_THRESHOLD;
+}
+export function canHaveRock(seed, x, y) {
+  return getPlantClusterType(seed, x, y) === 'rock' && getPlantClusterDensity(seed, x, y) >= PLANT_DRAW_THRESHOLD;
 }
 
-// 获取花卉颜色变体（确定性）
+// 获取花卉颜色变体（确定性，按植物簇统一 → 同簇野花同色连成一片）
 export function getFlowerColor(seed, x, y) {
-  const h = hashCoordinate(seed, x, y, 2300);
+  const cx = Math.floor(x / PLANT_CLUSTER);
+  const cy = Math.floor(y / PLANT_CLUSTER);
+  const h = hashCoordinate(seed, cx, cy, 2300);
   const colors = ['#e04040', '#f0c020', '#e060c0', '#8040e0', '#f0f0f0', '#e08030'];
   return colors[h % colors.length];
 }
 
-export function getDecorationVariant(seed, x, y) {
-  return hashCoordinate(seed, x, y, 1666) % 4;
+// =============================================================================
+// 植物生长与状态（时间相关，用于信息面板）
+// 生长阶段: 0=幼苗, 1=生长, 2=成熟, 3=凋零
+// 每个植物簇有独立生长周期，同簇植物同步生长（确定性，由 seed+坐标+周期决定）
+// =============================================================================
+const PLANT_GROWTH_PERIOD = 1200 * 90; // 90 天一个完整生长周期
+
+export function getPlantGrowthStage(seed, x, y, tick) {
+  const cx = Math.floor(x / PLANT_CLUSTER);
+  const cy = Math.floor(y / PLANT_CLUSTER);
+  const offset = hashCoordinate(seed, cx, cy, 3100) % PLANT_GROWTH_PERIOD;
+  const t = ((tick + offset) % PLANT_GROWTH_PERIOD + PLANT_GROWTH_PERIOD) % PLANT_GROWTH_PERIOD;
+  const p = t / PLANT_GROWTH_PERIOD;
+  if (p < 0.2) return 0;
+  if (p < 0.55) return 1;
+  if (p < 0.9) return 2;
+  return 3;
+}
+
+// 植物的季节状态（与日历绑定，随季节变化）
+export function getPlantStatusLabel(season) {
+  const map = { spring: '萌芽', summer: '茂盛', autumn: '结实', winter: '休眠' };
+  return map[season] || '生长';
+}
+
+// 植物簇标签
+export function getPlantTypeLabel(type) {
+  const map = {
+    bush: '灌木', flower: '野花', mushroom: '蘑菇', fern: '蕨类',
+    reed: '芦苇', cactus: '仙人掌', rock: '岩石', grass: '草丛',
+  };
+  return map[type] || type;
+}
+
+/**
+ * 汇总植物信息（供信息面板与提示使用）
+ * 无植物时返回 null
+ */
+export function getPlantInfo(seed, x, y, tick, season) {
+  const type = getPlantClusterType(seed, x, y);
+  if (!type) return null;
+  const density = getPlantClusterDensity(seed, x, y);
+  if (density < PLANT_DRAW_THRESHOLD) return null;
+  return {
+    type,
+    label: getPlantTypeLabel(type),
+    growthStage: getPlantGrowthStage(seed, x, y, tick),
+    status: getPlantStatusLabel(season),
+    density,
+    variant: getPlantClusterVariant(seed, x, y),
+  };
 }
 
 // =============================================================================
